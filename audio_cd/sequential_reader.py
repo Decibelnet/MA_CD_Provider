@@ -296,7 +296,6 @@ class SequentialCDReader:
                     await queue.put(_ReadFailure(err))
         finally:
             process = self._process
-            self._process = None
             if process is not None and process.returncode is None:
                 process.terminate()
                 try:
@@ -304,6 +303,10 @@ class SequentialCDReader:
                 except TimeoutError:
                     process.kill()
                     await process.wait()
+            # Retain the handle if termination or waiting raises.
+            if process is not None and process.returncode is None:
+                raise RuntimeError("CD subprocess termination was not confirmed")
+            self._process = None
 
     async def close(self) -> None:
         """Stop the shared process and release all reader resources."""
@@ -335,3 +338,6 @@ class SequentialCDReader:
             except TimeoutError:
                 process.kill()
                 await process.wait()
+        if process is not None and process.returncode is None:
+            raise RuntimeError("CD subprocess termination was not confirmed")
+        self._process = None
