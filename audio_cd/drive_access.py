@@ -16,6 +16,7 @@ class DriveAccessCoordinator:
         self._owner: object | None = None
         self._reading = False
         self._reserved = False
+        self._reservation_query = False
         self._changed = asyncio.Event()
 
     async def acquire_query(self) -> object | None:
@@ -42,10 +43,28 @@ class DriveAccessCoordinator:
 
     def promote_reservation(self, token: object) -> None:
         """Convert a reservation to extraction without releasing ownership."""
-        if self._owner is not token or not self._reserved:
-            raise RuntimeError("Invalid drive reservation token")
+        self.validate_reservation(token)
+        if self._reservation_query:
+            raise RuntimeError("Reservation query still owns the drive")
         self._reserved = False
         self._reading = True
+
+    def validate_reservation(self, token: object) -> None:
+        """Reject tokens that do not identify the current reservation."""
+        if self._owner is not token or not self._reserved:
+            raise RuntimeError("Invalid drive reservation token")
+
+    def begin_reservation_query(self, token: object) -> None:
+        self.validate_reservation(token)
+        if self._reservation_query:
+            raise RuntimeError("Reservation query already running")
+        self._reservation_query = True
+
+    def finish_reservation_query(self, token: object) -> None:
+        self.validate_reservation(token)
+        if not self._reservation_query:
+            raise RuntimeError("No reservation query running")
+        self._reservation_query = False
 
     def _claim(self, *, reading: bool) -> object:
         # No suspension between checking availability and assigning ownership.
@@ -60,6 +79,9 @@ class DriveAccessCoordinator:
         """Release only the matching acquisition, after subprocess cleanup."""
         if self._owner is None or self._owner is not token:
             raise RuntimeError("Invalid drive ownership token")
+        if self._reservation_query:
+            raise RuntimeError("Reservation query still owns the drive")
         self._owner = None
         self._reading = False
+        self._reserved = False
         self._changed.set()
