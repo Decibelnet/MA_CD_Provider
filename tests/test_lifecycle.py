@@ -566,3 +566,49 @@ class FailureEpochTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(self.lifecycle.close(), 2)
         manager._on_failure(reader, RuntimeError("after shutdown"))
         self.assertEqual(self.notifications, [])
+
+
+class IdleCleanupFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_failure_logged_and_ownership_retained(self):
+        manager_module = importlib.import_module("cd_lifecycle_test.reader_manager")
+        gate = module.DriveAccessCoordinator()
+        lifecycle = CDLifecycle("fake", [(1, 1), (2, 1)],
+                                idle_timeout=0.01, coordinator=gate)
+        with patch.object(manager_module, "SequentialCDReader", SimulatedReader):
+            try:
+                async def consume(number):
+                    return [chunk async for chunk in lifecycle.stream_track(number)]
+
+                await asyncio.wait_for(consume(1), 2)
+                manager = lifecycle._manager
+                reader = manager._reader
+                original = reader.close
+                token = lifecycle._ownership
+
+                async def fail():
+                    raise RuntimeError("idle termination failed")
+
+                reader.close = fail
+                try:
+                    timer = lifecycle._timer
+                    with self.assertLogs(module.LOGGER, level="ERROR") as logs:
+                        # asyncio.wait does not retrieve the task exception.
+                        await asyncio.wait({timer}, timeout=2)
+                        self.assertTrue(timer.done())
+                        await asyncio.sleep(0)
+                    self.assertIn("CD idle cleanup failed", logs.output[0])
+                    self.assertIn("idle termination failed", logs.output[0])
+                    self.assertTrue(lifecycle._cleanup_failed)
+                    self.assertIs(lifecycle._manager, manager)
+                    self.assertIs(manager._reader, reader)
+                    self.assertIs(lifecycle._ownership, token)
+                    self.assertIsNone(await gate.acquire_query())
+                    with self.assertRaisesRegex(module.SequentialReaderError, "cleanup failed"):
+                        await asyncio.wait_for(consume(2), 2)
+                finally:
+                    reader.close = original
+            finally:
+                await asyncio.wait_for(lifecycle.close(), 2)
+            token = await asyncio.wait_for(gate.acquire_query(), 2)
+            self.assertIsNotNone(token)
+            gate.release(token)
