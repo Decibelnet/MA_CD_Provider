@@ -243,11 +243,15 @@ class CDLifecycle:
             self._cancel_timer()
             await self._release()
 
-    async def close(self) -> None:
-        """Permanently close this lifecycle, sharing shutdown among callers."""
+    def begin_close(self) -> None:
+        """Prevent new preparation and interrupt pending ownership acquisition."""
         self._closed = True
         if self._acquiring is not None:
             self._acquiring.cancel()
+
+    async def close(self) -> None:
+        """Permanently close this lifecycle, sharing shutdown among callers."""
+        self.begin_close()
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close())
         await asyncio.shield(self._close_task)
