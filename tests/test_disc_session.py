@@ -1723,3 +1723,197 @@ class CombinedShutdownCancellationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_shutdown_during_cancelled_reader_replacement(self):
         await self.check_shutdown("replacement")
+
+
+class CombinedRecoveryCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await CombinedTOCCancellationTests.asyncSetUp(self)
+
+    process = CombinedExtractionTests.process
+    toc_process = CombinedTOCCancellationTests.toc_process
+
+    async def consume(self, manager, disc, number=1):
+        return b"".join([chunk async for chunk in manager.stream_track(
+            disc.disc_id, number, expected_generation=disc.generation)])
+
+    async def available(self, manager):
+        token = await manager.coordinator.acquire_query()
+        self.assertIsNotNone(token)
+        manager.coordinator.release(token)
+
+    async def clean(self, manager, disc):
+        self.assertIsNone(disc.lifecycle._manager)
+        self.assertIsNone(disc.lifecycle._ownership)
+        self.assertFalse(manager._failures)
+        self.assertFalse(manager._failed_generations)
+        await self.available(manager)
+
+    async def recover(self, manager, disc):
+        before = len(self.commands)
+        self.assertEqual(await asyncio.wait_for(
+            self.consume(manager, disc), 3), self.pcm[:176400])
+        reader = disc.lifecycle._manager._reader
+        token = disc.lifecycle._ownership
+        self.assertEqual(await asyncio.wait_for(
+            self.consume(manager, disc, 2), 3), self.pcm[176400:])
+        self.assertIs(disc.lifecycle._manager._reader, reader)
+        self.assertIs(disc.lifecycle._ownership, token)
+        self.assertEqual(len(self.commands), before + 2)
+        self.assertEqual(manager.current.generation, disc.generation)
+        self.assertIs(manager.current.lifecycle, disc.lifecycle)
+        await manager.close()
+        self.assertTrue(disc.lifecycle._closed)
+        await self.clean(manager, disc)
+
+    async def test_successive_independent_cancellations(self):
+        blocked_query = self.toc_process(blocked=True)
+        delayed = self.process(b"", blocked=True)
+        active = self.process(b"", blocked=True)
+        good = self.process(self.pcm)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        pending = iter((blocked_query, self.toc_process(), delayed,
+                        self.toc_process(), active, self.toc_process(), good))
+
+        async def spawn(*args, **kwargs):
+            self.commands.append(args)
+            proc = next(pending)
+            if proc is delayed:
+                entered.set()
+                await release.wait()
+            return proc
+
+        tasks = []
+        with patch.object(asyncio, "create_subprocess_exec", spawn):
+            try:
+                for phase, event, proc in (
+                    ("toc", blocked_query.entered, blocked_query),
+                    ("startup", entered, delayed),
+                    ("active", active.reading, active),
+                ):
+                    task = asyncio.create_task(self.consume(self.manager, self.first))
+                    tasks.append(task)
+                    await asyncio.wait_for(event.wait(), 2)
+                    self.assertIsNone(await self.manager.coordinator.acquire_query())
+                    task.cancel()
+                    if phase == "startup":
+                        reader = self.first.lifecycle._manager._reader
+                        async with asyncio.timeout(2):
+                            while not reader._producer.cancelling():
+                                await asyncio.sleep(0)
+                        self.assertFalse(task.done())
+                        release.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 3)
+                    self.assertEqual(proc.returncode, -15)
+                    self.assertEqual(self.manager.current.generation,
+                                     self.first.generation)
+                    self.assertIs(self.manager.current.lifecycle, self.first.lifecycle)
+                    await self.clean(self.manager, self.first)
+                self.assertEqual(len(self.commands), 5)
+                await self.recover(self.manager, self.first)
+                self.assertEqual(len(self.commands), 7)
+                self.assertIsNotNone(good.returncode)
+            finally:
+                release.set()
+                blocked_query.ready.set()
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_same_disc_reinsertion_after_cancelled_extraction(self):
+        active = self.process(b"", blocked=True)
+        good = self.process(self.pcm)
+        pending = iter((self.toc_process(), active, self.toc_process(),
+                        self.toc_process(), good))
+
+        async def spawn(*args, **kwargs):
+            self.commands.append(args)
+            return next(pending)
+
+        with patch.object(asyncio, "create_subprocess_exec", spawn):
+            task = asyncio.create_task(self.consume(self.manager, self.first))
+            try:
+                await asyncio.wait_for(active.reading.wait(), 2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 3)
+                self.assertEqual(active.returncode, -15)
+                await self.clean(self.manager, self.first)
+                self.manager.media.check.side_effect = [CHANGED, PRESENT, PRESENT]
+                second = await asyncio.wait_for(self.manager.refresh(force=True), 3)
+                self.manager.media.check.side_effect = None
+                self.assertEqual(second.disc_id, self.first.disc_id)
+                self.assertEqual(second.generation, self.first.generation + 1)
+                self.assertIsNot(second.lifecycle, self.first.lifecycle)
+                self.assertTrue(self.first.lifecycle._closed)
+                with self.assertRaisesRegex(session.DriveError, "Obsolete"):
+                    await self.consume(self.manager, self.first)
+                self.assertEqual(len(self.commands), 3)
+                await self.recover(self.manager, second)
+                self.assertEqual(len(self.commands), 5)
+                self.assertIsNotNone(good.returncode)
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_replacement_manager_after_interrupted_shutdown(self):
+        query = self.toc_process(blocked=True, defer_exit=True)
+        good = self.process(self.pcm)
+        pending = iter((query, self.toc_process(), self.toc_process(), good))
+
+        async def spawn(*args, **kwargs):
+            self.commands.append(args)
+            return next(pending)
+
+        tasks = []
+        with patch.object(asyncio, "create_subprocess_exec", spawn):
+            try:
+                playback = asyncio.create_task(self.consume(self.manager, self.first))
+                tasks.append(playback)
+                await asyncio.wait_for(query.entered.wait(), 2)
+                playback.cancel()
+                await asyncio.wait_for(query.terminated.wait(), 2)
+                closing = asyncio.create_task(self.manager.close())
+                tasks.append(closing)
+                await asyncio.sleep(0)
+                shutdown = self.manager._close_task
+                self.assertIsNone(self.manager.current)
+                self.assertFalse(shutdown.done())
+                closing.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await closing
+                self.assertFalse(shutdown.done())
+                self.assertIsNone(await self.manager.coordinator.acquire_query())
+                query.returncode = -15
+                query.ready.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(playback, 3)
+                await asyncio.wait_for(self.manager.close(), 3)
+                self.assertTrue(shutdown.done())
+                self.assertTrue(self.first.lifecycle._closed)
+                await self.clean(self.manager, self.first)
+                replacement = session.DiscSessionManager(idle_timeout=90)
+                self.addAsyncCleanup(replacement.close)
+                replacement.media.check = AsyncMock(return_value=PRESENT)
+                second = await asyncio.wait_for(replacement.refresh(), 3)
+                self.assertEqual(second.disc_id, self.first.disc_id)
+                self.assertEqual(second.generation, 1)
+                self.assertIsNot(second.lifecycle, self.first.lifecycle)
+                with self.assertRaisesRegex(session.DriveError, "closed"):
+                    await self.manager.refresh()
+                with self.assertRaisesRegex(session.DriveError, "closed"):
+                    await self.consume(self.manager, self.first)
+                await self.recover(replacement, second)
+                self.assertEqual(len(self.commands), 4)
+                self.assertIsNotNone(good.returncode)
+                await self.clean(self.manager, self.first)
+            finally:
+                query.returncode = -15
+                query.ready.set()
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
