@@ -2155,3 +2155,76 @@ class CombinedOwnershipShutdownTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ownership_release_as_shutdown_begins(self):
         await self.check_shutdown(release_on_close=True)
+
+
+class CombinedTerminationRaceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await CombinedTOCCancellationTests.asyncSetUp(self)
+
+    process = CombinedExtractionTests.process
+    play = CombinedExtractionTests.play
+    toc_process = CombinedTOCCancellationTests.toc_process
+
+    async def test_cancelled_extraction_exit_race_recovers(self):
+        old = self.process(b"", blocked=True)
+        good = self.process(self.pcm)
+        calls = []
+        pending = iter((self.toc_process(), old, self.toc_process(), good))
+
+        def terminate():
+            calls.append("terminate")
+            raise ProcessLookupError("already exited")
+
+        async def wait():
+            calls.append("wait")
+            old.returncode = 0
+            return 0
+
+        old.terminate = terminate
+        old.wait = wait
+
+        async def spawn(*args, **kwargs):
+            return next(pending)
+
+        async def observe_close():
+            # Observe the expected pre-fix cleanup failure without adding
+            # a duplicate teardown error to the primary regression failure.
+            try:
+                await self.manager.close()
+            except ProcessLookupError:
+                if old.returncode is not None:
+                    raise
+
+        self._cleanups = [
+            (observe_close, args, kwargs)
+            if function == self.manager.close else (function, args, kwargs)
+            for function, args, kwargs in self._cleanups
+        ]
+        lifecycle = self.first.lifecycle
+        with patch.object(asyncio, "create_subprocess_exec", spawn):
+            task = asyncio.create_task(self.play())
+            try:
+                await asyncio.wait_for(old.reading.wait(), 2)
+                reader = lifecycle._manager._reader
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 3)
+                self.assertEqual(calls, ["terminate", "wait"])
+                self.assertEqual(old.returncode, 0)
+                self.assertIsNone(reader._process)
+                self.assertIsNone(lifecycle._manager)
+                self.assertIsNone(lifecycle._ownership)
+                self.assertFalse(lifecycle._cleanup_failed)
+                self.assertEqual(self.manager.current.generation, self.first.generation)
+                token = await asyncio.wait_for(self.manager.coordinator.acquire_query(), 2)
+                self.assertIsNotNone(token)
+                self.manager.coordinator.release(token)
+                self.assertEqual(await self.play(), self.pcm[:176400])
+                self.assertEqual(await self.play(2), self.pcm[176400:])
+                self.assertFalse(self.manager._failed_generations)
+                await self.manager.close()
+                self.assertIsNone(lifecycle._ownership)
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
