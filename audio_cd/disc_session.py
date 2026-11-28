@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from dataclasses import dataclass, replace
 
 from .drive import CDDrive, DriveError
 from .drive_access import DriveAccessCoordinator
@@ -146,6 +148,85 @@ class DiscSessionManager:
                 disc_id, self._generation, toc, time.monotonic(), lifecycle
             )
             return self._session
+
+    async def _validate_playback(
+        self, session: DiscSession, new_reader: bool, reservation: object | None,
+    ) -> None:
+        """Validate without acquiring locks or closing the active lifecycle."""
+        async def observe() -> None:
+            while True:
+                observation = await self.media.check()
+                if (
+                    observation.status != DriveStatus.DISC_PRESENT
+                    or observation.error is not None
+                    or observation.changed is not False
+                ):
+                    raise DriveError("CD media changed or became unverified")
+                if not observation.retained:
+                    return
+
+        self._require_generation(session.generation)
+        await observe()
+        if new_reader:
+            if reservation is None:
+                raise DriveError("Missing CD playback reservation")
+            output = await self.drive.query(reservation=reservation)
+            if output is None:
+                raise DriveError("Fresh CD TOC is unavailable")
+            try:
+                toc = tuple(parse_toc(output))
+            except ValueError as err:
+                raise DriveError(str(err)) from err
+            await observe()
+            disc_id = hashlib.sha256(output.encode()).hexdigest()[:12]
+            if disc_id != session.disc_id or toc != session.toc:
+                raise DriveError("CD identity changed before playback")
+            self._session = replace(session, checked_at=time.monotonic())
+
+    async def stream_track(
+        self, disc_id: str, track_number: int, seek_position: int = 0,
+        *, expected_generation: int | None = None,
+    ) -> AsyncGenerator[bytes]:
+        """Bind playback to a current session and validate before extraction."""
+        await self._lock.acquire()
+        locked = True
+        validation_failed = False
+
+        def prepared() -> None:
+            nonlocal locked
+            locked = False
+            self._lock.release()
+
+        try:
+            if self._closed:
+                raise DriveError("Disc session manager is closed")
+            await self._await_cleanup()
+            self._require_generation(expected_generation)
+            session = self._session
+            if session is None or session.disc_id != disc_id:
+                raise DriveError("Requested CD session is unavailable")
+
+            async def validate(new_reader: bool, reservation: object | None) -> None:
+                nonlocal validation_failed
+                try:
+                    await self._validate_playback(session, new_reader, reservation)
+                except BaseException:
+                    validation_failed = True
+                    raise
+
+            async with aclosing(session.lifecycle.stream_track(
+                track_number, seek_position, validate=validate, on_prepared=prepared,
+            )) as stream:
+                async for chunk in stream:
+                    yield chunk
+        finally:
+            if locked:
+                try:
+                    # The downstream generator has unwound before cleanup.
+                    if validation_failed:
+                        await self._invalidate()
+                finally:
+                    self._lock.release()
 
     def _require_generation(self, generation: int | None) -> None:
         if generation is not None and (
