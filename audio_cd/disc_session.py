@@ -1,0 +1,166 @@
+"""Manage validated CD identities independently of Music Assistant."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import time
+from dataclasses import dataclass
+
+from .drive import CDDrive, DriveError
+from .drive_access import DriveAccessCoordinator
+from .lifecycle import CDLifecycle
+from .media_status import DriveStatus, MediaStatus
+from .toc import CDTrack, parse_toc
+
+
+@dataclass(frozen=True)
+class DiscSession:
+    disc_id: str
+    generation: int
+    toc: tuple[CDTrack, ...]
+    checked_at: float
+    lifecycle: CDLifecycle
+
+    @property
+    def tracks(self) -> tuple[tuple[int, int], ...]:
+        return tuple((t.number, t.duration) for t in self.toc if t.duration)
+
+    @property
+    def track_sectors(self) -> tuple[tuple[int, int], ...]:
+        return tuple((t.number, t.sectors) for t in self.toc)
+
+
+class DiscSessionManager:
+    """One manager per drive; validation alone does not reserve extraction."""
+
+    def __init__(self, device: str = "/dev/sr0", *,
+                 cache_seconds: float = 5, idle_timeout: float = 90) -> None:
+        if cache_seconds < 0 or idle_timeout <= 0:
+            raise ValueError("Invalid session timeout")
+        self.device = device
+        self.cache_seconds = cache_seconds
+        self.idle_timeout = idle_timeout
+        self.coordinator = DriveAccessCoordinator()
+        self.drive = CDDrive(device, coordinator=self.coordinator)
+        self.media = MediaStatus(device)
+        self._lock = asyncio.Lock()
+        self._session: DiscSession | None = None
+        self._generation = 0
+        self._cleanup: asyncio.Task[None] | None = None
+        self._closed = False
+
+    @property
+    def current(self) -> DiscSession | None:
+        """Last validated session, not a fresh physical observation."""
+        return self._session
+
+    @staticmethod
+    def _observe_cleanup(task: asyncio.Task[None]) -> None:
+        # Retrieve failures even if the initiating caller was cancelled.
+        # The retained task still raises on subsequent awaits.
+        if not task.cancelled():
+            task.exception()
+
+    async def _await_cleanup(self) -> None:
+        if self._cleanup is not None:
+            await asyncio.shield(self._cleanup)
+            self._cleanup = None
+
+    async def _invalidate(self) -> None:
+        # No suspension between detaching the session and scheduling cleanup.
+        old = self._session
+        self._session = None
+        if old is not None:
+            self._cleanup = asyncio.create_task(old.lifecycle.close())
+            self._cleanup.add_done_callback(self._observe_cleanup)
+        await self._await_cleanup()
+
+    async def _observe(self) -> bool:
+        """Process retained events before accepting a fresh observation."""
+        while True:
+            observation = await self.media.check()
+            verified = (
+                observation.status == DriveStatus.DISC_PRESENT
+                and observation.error is None
+                and observation.changed is not None
+            )
+            if not verified or observation.changed:
+                await self._invalidate()
+            if not observation.retained:
+                return verified and not observation.changed
+
+    async def refresh(self, *, force: bool = False,
+                      require_toc: bool = False,
+                      expected_generation: int | None = None) -> DiscSession:
+        """Validate media and refresh metadata when permitted.
+
+        A skipped query may reuse a validated session for metadata only.
+        require_toc rejects skipped queries. Extraction startup coordination
+        is deliberately outside this method.
+        """
+        async with self._lock:
+            if self._closed:
+                raise DriveError("Disc session manager is closed")
+            await self._await_cleanup()
+            # A fresh change event invalidates the old session but may still
+            # describe a present disc. Reobserve before reading its TOC.
+            unchanged = await self._observe()
+            if not unchanged:
+                if not await self._observe():
+                    raise DriveError("CD media is unavailable or unverified")
+            self._require_generation(expected_generation)
+            old = self._session
+            if (old is not None and not force and not require_toc
+                    and time.monotonic() - old.checked_at < self.cache_seconds):
+                return old
+            try:
+                output = await self.drive.query()
+                if output is None:
+                    if old is not None and not require_toc:
+                        return old
+                    raise DriveError("Fresh CD TOC is unavailable during extraction")
+                toc = tuple(parse_toc(output))
+                if not any(t.duration for t in toc):
+                    raise DriveError("No audio tracks were found on the inserted disc")
+            except ValueError as err:
+                await self._invalidate()
+                raise DriveError(str(err)) from err
+            except DriveError:
+                await self._invalidate()
+                raise
+            if not await self._observe():
+                raise DriveError("CD media changed or became unverified during TOC query")
+            disc_id = hashlib.sha256(output.encode()).hexdigest()[:12]
+            if old is not None and (old.disc_id != disc_id or old.toc != toc):
+                await self._invalidate()
+            self._require_generation(expected_generation)
+            if self._session is None:
+                lifecycle = CDLifecycle(
+                    self.device, [(t.number, t.sectors) for t in toc],
+                    idle_timeout=self.idle_timeout, coordinator=self.coordinator,
+                )
+                self._generation += 1
+            else:
+                lifecycle = self._session.lifecycle
+            self._session = DiscSession(
+                disc_id, self._generation, toc, time.monotonic(), lifecycle
+            )
+            return self._session
+
+    def _require_generation(self, generation: int | None) -> None:
+        if generation is not None and (
+            self._session is None or self._session.generation != generation
+        ):
+            raise DriveError("Obsolete CD session")
+
+    async def invalidate(self, generation: int) -> None:
+        """Invalidate only the session associated with a reported failure."""
+        async with self._lock:
+            if self._session is not None and self._session.generation == generation:
+                await self._invalidate()
+
+    async def close(self) -> None:
+        """Permanently close the manager and await outstanding cleanup."""
+        async with self._lock:
+            self._closed = True
+            await self._invalidate()
