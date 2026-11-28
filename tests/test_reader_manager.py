@@ -270,3 +270,83 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     pass
         self.assertEqual(calls, [])
+
+
+class FailureIdentityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        FakeReader.instances = []
+        self.notifications = []
+
+        class ReportingReader(FakeReader):
+            def __init__(self, device, tracks, *, on_failure=None):
+                super().__init__(device, tracks)
+                self.on_failure = on_failure
+
+        patcher = patch.object(module, "SequentialCDReader", ReportingReader)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.manager = module.CDReaderManager(
+            "/dev/test", [(n, 100) for n in range(1, 5)],
+            on_failure=lambda reader, error: self.notifications.append((reader, error)),
+        )
+        self.addAsyncCleanup(self.manager.close)
+
+    async def read(self, number, seek=0):
+        async def consume():
+            return b"".join([
+                chunk async for chunk in self.manager.stream_track(number, seek)
+            ])
+        return await asyncio.wait_for(consume(), 2)
+
+    async def test_current_reader_failure_forwarded_with_identity(self):
+        await self.read(1)
+        reader = FakeReader.instances[0]
+        error = RuntimeError("extraction failed")
+        reader.on_failure(error)
+        self.assertEqual(self.notifications, [(reader, error)])
+
+    async def test_consecutive_requests_preserve_failure_identity(self):
+        await self.read(1)
+        reader = FakeReader.instances[0]
+        await self.read(2)
+        self.assertEqual(len(FakeReader.instances), 1)
+        self.assertIs(self.manager._reader, reader)
+        error = RuntimeError("second track failed")
+        reader.on_failure(error)
+        self.assertEqual(self.notifications, [(reader, error)])
+
+    async def test_replaced_reader_notifications_ignored(self):
+        await self.read(1)
+        old = FakeReader.instances[0]
+        await self.read(3)
+        current = FakeReader.instances[1]
+        self.assertTrue(old.closed)
+        old.on_failure(RuntimeError("obsolete failure"))
+        self.assertEqual(self.notifications, [])
+        error = RuntimeError("current failure")
+        current.on_failure(error)
+        self.assertEqual(self.notifications, [(current, error)])
+
+    async def test_closed_manager_ignores_notifications(self):
+        await self.read(1)
+        reader = FakeReader.instances[0]
+        original_close = reader.close
+
+        async def close_with_notification():
+            reader.on_failure(RuntimeError("notification during shutdown"))
+            await original_close()
+
+        with patch.object(reader, "close", close_with_notification):
+            await asyncio.wait_for(self.manager.close(), 2)
+        reader.on_failure(RuntimeError("late notification"))
+        self.assertTrue(reader.closed)
+        self.assertEqual(self.notifications, [])
+
+    async def test_ordinary_replacement_and_shutdown_do_not_notify(self):
+        for number, seek in ((1, 0), (3, 0), (2, 0), (2, 0), (3, 1)):
+            await self.read(number, seek)
+        self.assertEqual(len(FakeReader.instances), 5)
+        self.assertTrue(all(reader.closed for reader in FakeReader.instances[:-1]))
+        await asyncio.wait_for(self.manager.close(), 2)
+        self.assertTrue(all(reader.closed for reader in FakeReader.instances))
+        self.assertEqual(self.notifications, [])
