@@ -2061,3 +2061,97 @@ class CombinedObsoletePCMTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_implicit_generation_binding_rejects_obsolete_pcm(self):
         await self.check_pcm("replacement", explicit=False)
+
+
+class CombinedOwnershipShutdownTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await PlaybackTests.asyncSetUp(self)
+        self.first.lifecycle.idle_timeout = 90
+
+    play = PlaybackTests.play
+    stream = PlaybackTests.stream
+
+    async def check_shutdown(self, *, cancel_caller=False, release_on_close=False):
+        gate = self.manager.coordinator
+        lifecycle = self.first.lifecycle
+        token = await gate.acquire_query()
+        self.assertIsNotNone(token)
+        entered = asyncio.Event()
+        original = gate.acquire_reservation
+        tasks = []
+        released = False
+
+        async def acquire():
+            entered.set()
+            return await original()
+
+        async def consume():
+            chunks = []
+            try:
+                async for chunk in self.stream():
+                    chunks.append(chunk)
+            except Exception as error:
+                return chunks, error
+            return chunks, None
+
+        async def close():
+            await self.manager.close()
+
+        with patch.object(gate, "acquire_reservation", side_effect=acquire):
+            playback = asyncio.create_task(consume())
+            tasks.append(playback)
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                self.assertIsNotNone(lifecycle._acquiring)
+                self.assertFalse(playback.done())
+                shutdown = asyncio.create_task(close())
+                tasks.append(shutdown)
+                async with asyncio.timeout(2):
+                    while not self.manager._closed:
+                        await asyncio.sleep(0)
+                retained = self.manager._close_task
+                self.assertIsNotNone(retained)
+                if cancel_caller:
+                    shutdown.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await shutdown
+                    shutdown = asyncio.create_task(close())
+                    tasks.append(shutdown)
+                if release_on_close:
+                    gate.release(token)
+                    released = True
+                done, pending = await asyncio.wait(
+                    {playback, shutdown}, timeout=0.2)
+                self.assertFalse(pending, "Shutdown or playback remains blocked")
+                shutdown.result()
+                chunks, error = playback.result()
+                self.assertEqual(chunks, [])
+                self.assertIsNotNone(error)
+                self.assertRegex(str(error), "[Cc]losed")
+                self.assertIs(self.manager._close_task, retained)
+                self.assertIsNone(self.manager.current)
+                self.assertIsNone(lifecycle._acquiring)
+                self.assertIsNone(lifecycle._manager)
+                self.assertIsNone(lifecycle._ownership)
+                self.assertEqual(self.readers, [])
+                if not released:
+                    self.assertIs(gate._owner, token)
+                else:
+                    self.assertIsNone(gate._owner)
+            finally:
+                if not released:
+                    gate.release(token)
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await self.manager.close()
+        available = await asyncio.wait_for(gate.acquire_query(), 2)
+        self.assertIsNotNone(available)
+        gate.release(available)
+
+    async def test_shutdown_during_blocked_reservation(self):
+        await self.check_shutdown()
+
+    async def test_cancelled_shutdown_caller_during_blocked_reservation(self):
+        await self.check_shutdown(cancel_caller=True)
+
+    async def test_ownership_release_as_shutdown_begins(self):
+        await self.check_shutdown(release_on_close=True)
