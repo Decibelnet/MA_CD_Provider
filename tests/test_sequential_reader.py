@@ -360,5 +360,69 @@ class FailureNotificationTests(unittest.IsolatedAsyncioTestCase):
                 await stream.aclose()
 
 
+
+class CleanupFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_completed_producer_failure_retains_unterminated_process(self):
+        reader = SequentialCDReader("/dev/test", [(1, 1)])
+        process = _FakeProcess(b"", 1024)
+        error = RuntimeError("termination failed")
+        calls = []
+
+        def fail():
+            calls.append(True)
+            raise error
+
+        process.terminate = fail
+        reader._process = process
+
+        async def producer():
+            raise error
+
+        reader._producer = asyncio.create_task(producer())
+        await asyncio.wait({reader._producer}, timeout=2)
+        self.assertTrue(reader._producer.done())
+        with self.assertRaisesRegex(RuntimeError, "termination failed"):
+            await asyncio.wait_for(reader.close(), 2)
+        self.assertIs(reader._process, process)
+        self.assertIsNone(process.returncode)
+        self.assertEqual(calls, [True])
+
+    async def test_completed_producer_failure_propagates_after_fallback(self):
+        reader = SequentialCDReader("/dev/test", [(1, 1)])
+        process = _FakeProcess(b"", 1024)
+        reader._process = process
+        error = RuntimeError("producer cleanup failed")
+
+        async def producer():
+            raise error
+
+        reader._producer = asyncio.create_task(producer())
+        await asyncio.wait({reader._producer}, timeout=2)
+        self.assertTrue(reader._producer.done())
+        with self.assertRaises(RuntimeError) as caught:
+            await asyncio.wait_for(reader.close(), 2)
+        self.assertIs(caught.exception, error)
+        self.assertTrue(process.terminated)
+        self.assertIsNotNone(process.returncode)
+        self.assertIsNone(reader._process)
+
+    async def test_unconfirmed_termination_retains_process(self):
+        reader = SequentialCDReader("/dev/test", [(1, 1)])
+        process = _FakeProcess(b"", 1024)
+
+        def terminate():
+            pass
+
+        async def wait():
+            return 0
+
+        process.terminate = terminate
+        process.wait = wait
+        reader._process = process
+        with self.assertRaisesRegex(RuntimeError, "termination was not confirmed"):
+            await asyncio.wait_for(reader.close(), 2)
+        self.assertIs(reader._process, process)
+
+
 if __name__ == "__main__":
     unittest.main()
