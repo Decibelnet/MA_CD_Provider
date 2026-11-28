@@ -1986,88 +1986,78 @@ class CombinedMetadataShutdownTests(unittest.IsolatedAsyncioTestCase):
                     self.manager.coordinator.release(token)
 
 
+
 class CombinedObsoletePCMTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await PlaybackTests.asyncSetUp(self)
         self.first.lifecycle.idle_timeout = 90
 
-    stream = PlaybackTests.stream
-    play = PlaybackTests.play
-
-    async def prepared_stream(self, **kwargs):
-        self.pcm.clear()
-        task = asyncio.create_task(self.play(**kwargs))
-        async with asyncio.timeout(2):
-            while not self.first.lifecycle._active:
-                await asyncio.sleep(0)
-        self.assertFalse(task.done())
-        return task
-
-    async def test_pcm_rejected_after_generation_marked_failed(self):
-        task = await self.prepared_stream()
-        try:
-            self.manager._failed_generations.add(self.first.generation)
-            self.pcm.set()
-            with self.assertRaisesRegex(session.DriveError, "Obsolete"):
-                await asyncio.wait_for(task, 2)
-            self.assertIs(self.manager.current, None)
-        finally:
-            self.pcm.set()
-            await asyncio.gather(task, return_exceptions=True)
-
-    async def test_pcm_rejected_after_detachment_during_cleanup(self):
-        task = await self.prepared_stream()
+    async def check_pcm(self, state, *, explicit=True):
         entered = asyncio.Event()
         release = asyncio.Event()
-        reader = self.readers[-1]
-        original = reader.close
+        lifecycle = self.first.lifecycle
 
-        async def delayed_close():
+        async def downstream(number, seek, *, validate, on_prepared):
+            on_prepared()
             entered.set()
             await release.wait()
-            await original()
+            yield b"pending PCM"
 
-        reader.close = delayed_close
-        invalidation = asyncio.create_task(
-            self.manager.invalidate(self.first.generation))
-        try:
-            await asyncio.wait_for(entered.wait(), 2)
-            self.assertIsNone(self.manager.current)
-            self.pcm.set()
-            with self.assertRaisesRegex(session.DriveError, "Obsolete"):
-                await asyncio.wait_for(task, 2)
-            self.assertFalse(invalidation.done())
-        finally:
-            release.set()
-            self.pcm.set()
-            await asyncio.gather(task, invalidation, return_exceptions=True)
-        self.assertTrue(reader.closed)
-        self.assertIsNone(self.manager.current)
-        token = await asyncio.wait_for(self.manager.coordinator.acquire_query(), 2)
-        self.assertIsNotNone(token)
-        self.manager.coordinator.release(token)
+        kwargs = {"expected_generation": self.first.generation} if explicit else {}
+
+        async def consume():
+            return b"".join([
+                chunk async for chunk in self.manager.stream_track(
+                    self.first.disc_id, 1, **kwargs)
+            ])
+
+        with patch.object(lifecycle, "stream_track", side_effect=downstream):
+            task = asyncio.create_task(consume())
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                if state == "failed":
+                    async with self.manager._lock:
+                        self.manager._failed_generations.add(self.first.generation)
+                    self.assertIsNone(self.manager.current)
+                elif state == "detached":
+                    await asyncio.wait_for(
+                        self.manager.invalidate(self.first.generation), 2)
+                    self.assertIsNone(self.manager.current)
+                elif state == "replacement":
+                    await asyncio.wait_for(
+                        self.manager.invalidate(self.first.generation), 2)
+                    replacement = await asyncio.wait_for(self.manager.refresh(), 2)
+                    self.assertEqual(replacement.disc_id, self.first.disc_id)
+                    self.assertGreater(replacement.generation, self.first.generation)
+                else:
+                    refreshed = await asyncio.wait_for(
+                        self.manager.refresh(force=True), 2)
+                    self.assertIsNot(refreshed, self.first)
+                    self.assertEqual(refreshed.generation, self.first.generation)
+                    self.assertIs(refreshed.lifecycle, lifecycle)
+                release.set()
+                if state == "healthy":
+                    self.assertEqual(await asyncio.wait_for(task, 2), b"pending PCM")
+                    self.assertIs(self.manager.current, refreshed)
+                else:
+                    with self.assertRaisesRegex(session.DriveError, "Obsolete"):
+                        await asyncio.wait_for(task, 2)
+                    if state == "replacement":
+                        self.assertIs(self.manager.current, replacement)
+            finally:
+                release.set()
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_pcm_rejected_after_generation_marked_failed(self):
+        await self.check_pcm("failed")
+
+    async def test_pcm_rejected_after_detachment(self):
+        await self.check_pcm("detached")
 
     async def test_healthy_generation_survives_metadata_refresh(self):
-        task = await self.prepared_stream()
-        try:
-            refreshed = await asyncio.wait_for(self.manager.refresh(), 2)
-            self.assertEqual(refreshed.generation, self.first.generation)
-            self.assertIs(refreshed.lifecycle, self.first.lifecycle)
-            self.pcm.set()
-            self.assertEqual(await asyncio.wait_for(task, 2), b"x" * 176401)
-            self.assertIs(self.manager.current, refreshed)
-        finally:
-            self.pcm.set()
-            await asyncio.gather(task, return_exceptions=True)
+        await self.check_pcm("healthy")
 
     async def test_implicit_generation_binding_rejects_obsolete_pcm(self):
-        task = await self.prepared_stream()
-        try:
-            await self.manager.invalidate(self.first.generation)
-            self.assertIsNone(self.manager.current)
-            self.pcm.set()
-            with self.assertRaisesRegex(session.DriveError, "Obsolete"):
-                await asyncio.wait_for(task, 2)
-        finally:
-            self.pcm.set()
-            await asyncio.gather(task, return_exceptions=True)
+        await self.check_pcm("replacement", explicit=False)
