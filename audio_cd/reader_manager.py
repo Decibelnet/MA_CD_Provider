@@ -17,7 +17,10 @@ class CDReaderManager:
     or the playback session ends.
     """
 
-    def __init__(self, device: str, track_sectors: Sequence[tuple[int, int]]) -> None:
+    def __init__(
+        self, device: str, track_sectors: Sequence[tuple[int, int]], *,
+        on_failure: Callable[[SequentialCDReader, BaseException], None] | None = None,
+    ) -> None:
         self.device = device
         self.track_sectors = tuple(track_sectors)
         self._numbers = tuple(number for number, _ in self.track_sectors)
@@ -29,6 +32,7 @@ class CDReaderManager:
         self._reader: SequentialCDReader | None = None
         self._last_index: int | None = None
         self._closed = False
+        self._on_failure = on_failure
 
     async def _release(self) -> None:
         """Release under the ownership lock; retain ownership if cancelled."""
@@ -83,7 +87,20 @@ class CDReaderManager:
                 if before_start is not None:
                     await before_start(new_reader)
                 if new_reader:
-                    self._reader = SequentialCDReader(self.device, self.track_sectors)
+                    if self._on_failure is None:
+                        self._reader = SequentialCDReader(self.device, self.track_sectors)
+                    else:
+                        # Capture this particular reader, not the mutable current slot.
+                        created_reader: SequentialCDReader
+
+                        def report_failure(error: BaseException) -> None:
+                            if not self._closed and self._reader is created_reader:
+                                self._on_failure(created_reader, error)
+
+                        created_reader = SequentialCDReader(
+                            self.device, self.track_sectors, on_failure=report_failure,
+                        )
+                        self._reader = created_reader
                 reader = self._reader
                 self._last_index = index
                 stream = reader.stream_track(track_number)
