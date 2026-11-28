@@ -31,10 +31,14 @@ class CDDrive:
         self.device = device
         self._coordinator = coordinator
 
-    async def query(self) -> str | None:
-        """Return the TOC, or None if extraction owns the drive."""
+    async def query(self, *, reservation: object | None = None) -> str | None:
+        """Return TOC under acquired or borrowed ownership, or skip if busy."""
         token = None
-        if self._coordinator is not None:
+        if reservation is not None:
+            if self._coordinator is None:
+                raise RuntimeError("Reservation requires a drive coordinator")
+            self._coordinator.begin_reservation_query(reservation)
+        elif self._coordinator is not None:
             token = await self._coordinator.acquire_query()
             if token is None:
                 return None
@@ -58,18 +62,29 @@ class CDDrive:
             ) from err
         finally:
             cleanup = asyncio.create_task(
-                self._finish_query(startup, communication, token)
+                self._finish_query(startup, communication, token, reservation)
             )
-            await asyncio.shield(cleanup)
+            if reservation is None:
+                await asyncio.shield(cleanup)
+            else:
+                # Borrowed ownership cannot be returned before cleanup.
+                cancelled = False
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                cleanup.result()
+                if cancelled:
+                    raise asyncio.CancelledError
 
-    async def _finish_query(self, startup, communication, token) -> None:
+    async def _finish_query(self, startup, communication, token, reservation) -> None:
         """Keep ownership until startup and physical process cleanup finish."""
         try:
             proc = await startup
         except Exception:
             # Subprocess creation failed; there is no process to clean up.
-            if token is not None:
-                self._coordinator.release(token)
+            self._finish_query_ownership(token, reservation)
             return
 
         if communication is None:
@@ -89,7 +104,12 @@ class CDDrive:
         # Drain the pipes even after termination to avoid pipe backpressure.
         await communication
         await proc.wait()
-        if token is not None:
+        self._finish_query_ownership(token, reservation)
+
+    def _finish_query_ownership(self, token, reservation) -> None:
+        if reservation is not None:
+            self._coordinator.finish_reservation_query(reservation)
+        elif token is not None:
             self._coordinator.release(token)
 
     async def stream_track(self, track_number: int) -> AsyncGenerator[bytes]:
