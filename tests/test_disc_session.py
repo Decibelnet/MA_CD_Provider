@@ -1111,3 +1111,124 @@ class CombinedTOCCancellationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_repeated_cancellation_during_reserved_toc_cleanup(self):
         await self.check_cancellation(repeated=True)
+
+
+class CombinedStartupCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await CombinedTOCCancellationTests.asyncSetUp(self)
+
+    process = CombinedExtractionTests.process
+    play = CombinedExtractionTests.play
+    toc_process = CombinedTOCCancellationTests.toc_process
+
+    async def check_startup(self, *, repeated=False, competing=False):
+        failed = self.process(b"", blocked=True)
+        good = self.process(self.pcm)
+        entered = asyncio.Event()
+        proceed = asyncio.Event()
+        commands = []
+        pending = iter((self.toc_process(), failed, self.toc_process(), good))
+
+        async def spawn(*args, **kwargs):
+            commands.append(args)
+            proc = next(pending)
+            if proc is failed:
+                entered.set()
+                await proceed.wait()
+            if proc is good:
+                self.assertEqual(failed.returncode, -15)
+            return proc
+
+        async def consume(number=1):
+            return b"".join([chunk async for chunk in self.manager.stream_track(
+                self.first.disc_id, number,
+                expected_generation=self.first.generation)])
+
+        lifecycle = self.first.lifecycle
+        replacement = None
+        with patch.object(asyncio, "create_subprocess_exec", spawn):
+            task = asyncio.create_task(consume())
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                manager = lifecycle._manager
+                reader = manager._reader
+                producer = reader._producer
+                token = lifecycle._ownership
+                self.assertIsNotNone(token)
+                self.assertFalse(lifecycle._reserved)
+                self.assertIsNone(reader._process)
+                self.assertEqual(len(commands), 2)
+                task.cancel()
+                async with asyncio.timeout(2):
+                    while reader._close_task is None or not producer.cancelling():
+                        await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                self.assertFalse(producer.done())
+                self.assertIs(lifecycle._ownership, token)
+                self.assertIsNone(await self.manager.coordinator.acquire_query())
+                if repeated:
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+                    self.assertIs(lifecycle._ownership, token)
+                if competing:
+                    replacement = asyncio.create_task(consume())
+                    await asyncio.sleep(0)
+                    self.assertFalse(replacement.done())
+                    self.assertEqual(len(commands), 2)
+                    self.assertIs(lifecycle._ownership, token)
+                proceed.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 3)
+                self.assertEqual(failed.returncode, -15)
+                self.assertTrue(failed.terminated.is_set())
+                self.assertTrue(producer.done())
+                self.assertIsNone(reader._process)
+                self.assertIsNone(manager._reader)
+                self.assertEqual(self.manager.current.generation,
+                                 self.first.generation)
+                self.assertFalse(self.manager._failures)
+                self.assertFalse(self.manager._failed_generations)
+                if replacement is None:
+                    self.assertIsNone(lifecycle._manager)
+                    self.assertIsNone(lifecycle._ownership)
+                    self.assertIsNone(lifecycle._timer)
+                    token2 = await asyncio.wait_for(
+                        self.manager.coordinator.acquire_query(), 1)
+                    self.assertIsNotNone(token2)
+                    self.manager.coordinator.release(token2)
+                    replacement = asyncio.create_task(consume())
+                self.assertEqual(await asyncio.wait_for(replacement, 3),
+                                 self.pcm[:176400])
+                self.assertEqual(await asyncio.wait_for(consume(2), 3),
+                                 self.pcm[176400:])
+                self.assertEqual(len(commands), 4)
+                self.assertTrue(all("-Q" in commands[i] for i in (0, 2)))
+                self.assertTrue(all("-r" in commands[i] for i in (1, 3)))
+                self.assertIsNot(lifecycle._manager, manager)
+                self.assertIsNot(lifecycle._ownership, token)
+                self.assertEqual(self.manager.current.generation,
+                                 self.first.generation)
+                self.assertIs(self.manager.current.lifecycle, lifecycle)
+                self.assertFalse(self.manager._failures)
+                self.assertFalse(self.manager._failed_generations)
+                await self.manager.close()
+                self.assertIsNotNone(good.returncode)
+                self.assertIsNone(lifecycle._ownership)
+                self.assertIsNone(lifecycle._manager)
+            finally:
+                proceed.set()
+                tasks = [task] + ([replacement] if replacement is not None else [])
+                for pending_task in tasks:
+                    if not pending_task.done():
+                        pending_task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_cancelled_extraction_startup(self):
+        await self.check_startup()
+
+    async def test_repeated_cancellation_during_extraction_startup(self):
+        await self.check_startup(repeated=True)
+
+    async def test_competing_playback_during_cancelled_startup(self):
+        await self.check_startup(competing=True)
