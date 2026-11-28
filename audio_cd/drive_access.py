@@ -7,7 +7,7 @@ import asyncio
 class DriveAccessCoordinator:
     """Event-loop-local ownership gate; callers release after physical cleanup.
 
-    Metadata waits for other metadata queries, but skips extraction ownership.
+    Metadata waits for other metadata queries, but skips reserved and extraction ownership.
     Extraction waits for ownership to become available. Each acquisition uses
     a unique token, preventing stale releases from affecting a newer owner.
     """
@@ -15,12 +15,13 @@ class DriveAccessCoordinator:
     def __init__(self) -> None:
         self._owner: object | None = None
         self._reading = False
+        self._reserved = False
         self._changed = asyncio.Event()
 
     async def acquire_query(self) -> object | None:
-        """Acquire query ownership, or return None while extraction owns it."""
+        """Acquire query ownership, or return None while reserved or extracting."""
         while self._owner is not None:
-            if self._reading:
+            if self._reading or self._reserved:
                 return None
             await self._changed.wait()
         return self._claim(reading=False)
@@ -31,11 +32,27 @@ class DriveAccessCoordinator:
             await self._changed.wait()
         return self._claim(reading=True)
 
+    async def acquire_reservation(self) -> object:
+        """Wait for exclusive ownership spanning validation and extraction."""
+        while self._owner is not None:
+            await self._changed.wait()
+        token = self._claim(reading=False)
+        self._reserved = True
+        return token
+
+    def promote_reservation(self, token: object) -> None:
+        """Convert a reservation to extraction without releasing ownership."""
+        if self._owner is not token or not self._reserved:
+            raise RuntimeError("Invalid drive reservation token")
+        self._reserved = False
+        self._reading = True
+
     def _claim(self, *, reading: bool) -> object:
         # No suspension between checking availability and assigning ownership.
         token = object()
         self._owner = token
         self._reading = reading
+        self._reserved = False
         self._changed = asyncio.Event()
         return token
 
