@@ -1917,3 +1917,70 @@ class CombinedRecoveryCancellationTests(unittest.IsolatedAsyncioTestCase):
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class CombinedMetadataShutdownTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await CombinedTOCCancellationTests.asyncSetUp(self)
+
+    toc_process = CombinedTOCCancellationTests.toc_process
+
+    async def test_shutdown_during_repeatedly_cancelled_metadata_query(self):
+        proc = self.toc_process(blocked=True, defer_exit=True)
+        tasks = []
+        with patch.object(asyncio, "create_subprocess_exec",
+                          new_callable=AsyncMock, return_value=proc) as spawn:
+            try:
+                refresh = asyncio.create_task(self.manager.refresh(force=True))
+                tasks.append(refresh)
+                await asyncio.wait_for(proc.entered.wait(), 1)
+                refresh.cancel()
+                await asyncio.wait_for(proc.terminated.wait(), 1)
+                refresh.cancel()
+                await asyncio.sleep(0)
+                closing = asyncio.create_task(self.manager.close())
+                tasks.append(closing)
+                await asyncio.sleep(0)
+                shutdown = self.manager._close_task
+                self.assertIsNone(self.manager.current)
+                closing.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await closing
+                joining = asyncio.create_task(self.manager.close())
+                tasks.append(joining)
+                await asyncio.sleep(0)
+                self.assertIs(self.manager._close_task, shutdown)
+                self.assertFalse(refresh.done())
+                self.assertFalse(shutdown.done())
+                self.assertFalse(joining.done())
+                self.assertIsNone(proc.returncode)
+                self.assertIsNotNone(self.manager.coordinator._owner)
+                proc.returncode = -15
+                proc.ready.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(refresh, 3)
+                await asyncio.wait_for(joining, 3)
+                self.assertTrue(shutdown.done())
+                self.assertTrue(self.first.lifecycle._closed)
+                self.assertIsNone(self.manager.current)
+                self.assertIsNone(self.first.lifecycle._manager)
+                self.assertIsNone(self.first.lifecycle._ownership)
+                self.assertFalse(self.manager._failures)
+                self.assertFalse(self.manager._failed_generations)
+                token = await asyncio.wait_for(
+                    self.manager.coordinator.acquire_query(), 1)
+                self.assertIsNotNone(token)
+                self.manager.coordinator.release(token)
+                with self.assertRaisesRegex(session.DriveError, "closed"):
+                    await self.manager.refresh(force=True)
+                await self.manager.close()
+                spawn.assert_awaited_once()
+            finally:
+                proc.returncode = -15
+                proc.ready.set()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await asyncio.wait_for(self.manager.close(), 3)
+                token = await asyncio.wait_for(
+                    self.manager.coordinator.acquire_query(), 1)
+                if token is not None:
+                    self.manager.coordinator.release(token)
