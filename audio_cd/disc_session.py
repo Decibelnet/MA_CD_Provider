@@ -50,6 +50,7 @@ class DiscSessionManager:
         self._generation = 0
         self._cleanup: asyncio.Task[None] | None = None
         self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
         self._failures: dict[int, asyncio.Task[None]] = {}
         self._failed_generations: set[int] = set()
 
@@ -300,8 +301,22 @@ class DiscSessionManager:
             if self._session is not None and self._session.generation == generation:
                 await self._invalidate()
 
+    async def _close(self) -> None:
+        # No new handlers can be registered after close marks us closed.
+        handlers = tuple(self._failures.values())
+        try:
+            async with self._lock:
+                await self._invalidate()
+        finally:
+            # Handlers acquire the session lock themselves. Never join them
+            # while holding it, including when lifecycle cleanup raises.
+            if handlers:
+                await asyncio.gather(*handlers, return_exceptions=True)
+
     async def close(self) -> None:
-        """Permanently close the manager and await outstanding cleanup."""
-        async with self._lock:
-            self._closed = True
-            await self._invalidate()
+        """Permanently close the manager, sharing shutdown among callers."""
+        self._closed = True
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close())
+            self._close_task.add_done_callback(self._observe_cleanup)
+        await asyncio.shield(self._close_task)
