@@ -313,7 +313,10 @@ class DiscSessionManager:
         handlers = tuple(self._failures.values())
         try:
             async with self._lock:
-                await self._invalidate()
+                try:
+                    await self._invalidate()
+                finally:
+                    await self.media.settle()
         finally:
             # Handlers acquire the session lock themselves. Never join them
             # while holding it, including when lifecycle cleanup raises.
