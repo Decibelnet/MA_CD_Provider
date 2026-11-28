@@ -362,3 +362,92 @@ class DriveTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await self.drive.query())
         finally:
             proc.ready.set()
+
+
+    async def check_query_termination(self, *, reserved=False,
+                                      fallback=False, confirmed=False):
+        token = await self.gate.acquire_reservation() if reserved else None
+        proc = FakeProcess(blocked=True)
+        killed = asyncio.Event()
+
+        async def communicate():
+            proc.entered.set()
+            await proc.ready.wait()
+            return b"TOC", None
+
+        def terminate():
+            proc.terminated.set()
+            if not fallback:
+                proc.ready.set()
+
+        def kill():
+            killed.set()
+            if confirmed:
+                proc.returncode = -9
+            proc.ready.set()
+
+        proc.communicate = communicate
+        proc.terminate = terminate
+        proc.kill = kill
+        self.spawn.return_value = proc
+        original_wait_for = asyncio.wait_for
+
+        async def wait_for(awaitable, timeout):
+            if fallback and timeout == 2:
+                # Cancel only the shield wrapper, as a real timeout would.
+                awaitable.cancel()
+                raise TimeoutError
+            return await original_wait_for(awaitable, timeout)
+
+        reader = None
+        query = asyncio.create_task(self.drive.query(reservation=token))
+        try:
+            await original_wait_for(proc.entered.wait(), 1)
+            owner = self.gate._owner
+            with patch.object(module.asyncio, "wait_for", side_effect=wait_for):
+                query.cancel()
+                if confirmed:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await query
+                else:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "termination was not confirmed"
+                    ):
+                        await query
+            self.assertEqual(killed.is_set(), fallback)
+            if confirmed:
+                self.assertEqual(proc.returncode, -9)
+                await self.available()
+            else:
+                self.assertIsNone(proc.returncode)
+                self.assertIs(self.gate._owner, owner)
+                reader = asyncio.create_task(self.gate.acquire_reader())
+                await asyncio.sleep(0)
+                self.assertFalse(reader.done())
+                if reserved:
+                    with self.assertRaises(RuntimeError):
+                        self.gate.release(token)
+                    with self.assertRaises(RuntimeError):
+                        self.gate.promote_reservation(token)
+                    with self.assertRaises(RuntimeError):
+                        await self.drive.query(reservation=token)
+                    self.assertIsNone(await self.drive.query())
+            self.spawn.assert_awaited_once()
+        finally:
+            proc.ready.set()
+            if reader is not None:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+            await asyncio.gather(query, return_exceptions=True)
+
+    async def test_unconfirmed_query_termination(self):
+        await self.check_query_termination()
+
+    async def test_unconfirmed_reserved_query_termination(self):
+        await self.check_query_termination(reserved=True)
+
+    async def test_query_kill_fallback_confirmed(self):
+        await self.check_query_termination(fallback=True, confirmed=True)
+
+    async def test_query_kill_fallback_unconfirmed(self):
+        await self.check_query_termination(fallback=True)
