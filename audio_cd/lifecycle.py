@@ -7,7 +7,7 @@ from contextlib import aclosing
 
 from .drive_access import DriveAccessCoordinator
 from .reader_manager import CDReaderManager
-from .sequential_reader import SequentialReaderError
+from .sequential_reader import SequentialCDReader, SequentialReaderError
 
 
 class CDLifecycle:
@@ -17,6 +17,7 @@ class CDLifecycle:
         self, device: str, track_sectors: Sequence[tuple[int, int]],
         idle_timeout: float = 90,
         coordinator: DriveAccessCoordinator | None = None,
+        *, on_failure: Callable[[int, BaseException], None] | None = None,
     ) -> None:
         if idle_timeout <= 0:
             raise ValueError("Idle timeout must be positive")
@@ -25,6 +26,7 @@ class CDLifecycle:
         self.idle_timeout = idle_timeout
         self._lock = asyncio.Lock()
         self._coordinator = coordinator
+        self._on_failure = on_failure
         self._ownership: object | None = None
         self._acquiring: asyncio.Task[object] | None = None
         self._manager: CDReaderManager | None = None
@@ -165,7 +167,23 @@ class CDLifecycle:
                 try:
                     if self._closed:
                         raise SequentialReaderError("Lifecycle is closed")
-                    self._manager = CDReaderManager(self.device, self.track_sectors)
+                    if self._on_failure is None:
+                        self._manager = CDReaderManager(self.device, self.track_sectors)
+                    else:
+                        created_manager: CDReaderManager
+
+                        def report_failure(
+                            reader: SequentialCDReader, error: BaseException,
+                        ) -> None:
+                            # The manager has already verified reader identity.
+                            # Capture the epoch now, before cleanup advances it.
+                            if not self._closed and self._manager is created_manager:
+                                self._on_failure(self._epoch, error)
+
+                        created_manager = CDReaderManager(
+                            self.device, self.track_sectors, on_failure=report_failure,
+                        )
+                        self._manager = created_manager
                 except BaseException:
                     self._release_ownership()
                     raise
