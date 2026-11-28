@@ -6,7 +6,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 package = types.ModuleType("cd_session_test")
 package.__path__ = [str(Path(__file__).resolve().parents[1] / "audio_cd")]
@@ -164,3 +164,297 @@ class DiscSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(first.lifecycle._closed)
         with self.assertRaisesRegex(session.DriveError, "closed"):
             await self.manager.refresh()
+
+
+class PlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.manager = session.DiscSessionManager(idle_timeout=0.05)
+        self.addAsyncCleanup(self.manager.close)
+        self.manager.media.check = AsyncMock(return_value=PRESENT)
+        self.toc = TOC + "  2. 4504 [01:00.04] 4504 [01:00.04]\n" + "  3. 4504 [01:00.04] 9008 [02:00.08]\n"
+        self.tokens = []
+        self.readers = []
+        self.pcm = asyncio.Event()
+        self.pcm.set()
+        owner = self
+
+        class Reader:
+            def __init__(self, device, tracks):
+                self.closed = False
+                owner.readers.append(self)
+
+            async def stream_track(self, number):
+                await owner.pcm.wait()
+                if self.closed:
+                    raise RuntimeError("reader closed")
+                yield b"x" * 176401
+
+            async def close(self):
+                self.closed = True
+                owner.pcm.set()
+
+        p = patch.object(importlib.import_module("cd_session_test.reader_manager"),
+                         "SequentialCDReader", Reader)
+        p.start()
+        self.addCleanup(p.stop)
+
+        async def query(*, reservation=None):
+            if reservation is not None:
+                self.manager.coordinator.validate_reservation(reservation)
+                self.assertIsNone(await self.manager.coordinator.acquire_query())
+            self.tokens.append(reservation)
+            return self.toc
+
+        self.manager.drive.query = AsyncMock(side_effect=query)
+        self.first = await self.manager.refresh()
+
+    def stream(self, number=1, seek=0, **kwargs):
+        return self.manager.stream_track(self.first.disc_id, number, seek, **kwargs)
+
+    async def play(self, number=1, seek=0, **kwargs):
+        return b"".join([chunk async for chunk in self.stream(number, seek, **kwargs)])
+
+    async def available(self):
+        token = await asyncio.wait_for(self.manager.coordinator.acquire_query(), 1)
+        self.assertIsNotNone(token)
+        self.manager.coordinator.release(token)
+
+    async def test_first_playback(self):
+        self.assertEqual(len(await self.play()), 176401)
+        self.assertEqual(len(self.tokens), 2)
+        self.assertIs(self.tokens[-1], self.first.lifecycle._ownership)
+        self.assertEqual(self.manager.current.generation, self.first.generation)
+
+    async def test_consecutive(self):
+        await self.play()
+        await self.play(2)
+        self.assertEqual(len(self.tokens), 2)
+        self.assertEqual(len(self.readers), 1)
+
+    async def replacement(self, first, second, seek=0):
+        await self.play(first)
+        token = self.tokens[-1]
+        result = await self.play(second, seek)
+        self.assertEqual(len(result), 176401 - seek * 176400)
+        self.assertEqual(len(self.readers), 2)
+        self.assertTrue(self.readers[0].closed)
+        self.assertEqual(len(self.tokens), 3)
+        self.assertIs(self.tokens[-1], token)
+
+    async def test_forward_skip(self):
+        await self.replacement(1, 3)
+
+    async def test_backward_skip(self):
+        await self.replacement(2, 1)
+
+    async def test_repeat(self):
+        await self.replacement(1, 1)
+
+    async def test_seek(self):
+        await self.replacement(1, 2, 1)
+
+    async def test_idle_expiry(self):
+        await self.play()
+        token = self.tokens[-1]
+        await asyncio.wait_for(self.first.lifecycle._timer, 1)
+        await self.available()
+        await self.play()
+        self.assertIsNot(self.tokens[-1], token)
+        self.assertTrue(self.readers[0].closed)
+
+    async def test_wrong_identity(self):
+        with self.assertRaises(session.DriveError):
+            await anext(self.manager.stream_track("wrong", 1))
+        self.assertIs(self.manager.current, self.first)
+        self.assertEqual(len(self.tokens), 1)
+
+    async def test_obsolete_generation(self):
+        with self.assertRaisesRegex(session.DriveError, "Obsolete"):
+            await self.play(expected_generation=0)
+        self.assertIs(self.manager.current, self.first)
+        self.assertEqual(len(self.tokens), 1)
+
+    async def rejected(self):
+        with self.assertRaises(session.DriveError):
+            await self.play()
+        self.assertIsNone(self.manager.current)
+        self.assertTrue(self.first.lifecycle._closed)
+        self.assertEqual(self.readers, [])
+        await self.available()
+
+    async def test_change_before_extraction(self):
+        self.manager.media.check.return_value = CHANGED
+        await self.rejected()
+        self.assertEqual(len(self.tokens), 1)
+
+    async def test_change_during_toc(self):
+        self.manager.media.check.side_effect = [PRESENT, CHANGED]
+        await self.rejected()
+        self.assertEqual(len(self.tokens), 2)
+
+    async def test_toc_mismatch(self):
+        self.toc = TOC
+        await self.rejected()
+
+    async def test_retained_adverse_playback(self):
+        self.manager.media.check.side_effect = [
+            media.MediaObservation(media.DriveStatus.DISC_PRESENT, True, retained=True),
+            PRESENT,
+        ]
+        await self.rejected()
+
+    async def wait_prepared(self):
+        async with asyncio.timeout(1):
+            while not self.first.lifecycle._active:
+                await asyncio.sleep(0)
+
+    async def test_session_lock_released_before_pcm(self):
+        self.pcm.clear()
+        task = asyncio.create_task(self.play())
+        try:
+            await self.wait_prepared()
+            self.assertFalse(task.done())
+            self.assertFalse(self.manager._lock.locked())
+            await asyncio.wait_for(self.manager.refresh(), 1)
+        finally:
+            self.pcm.set()
+            await asyncio.wait_for(task, 1)
+
+    async def test_concurrent_preparation(self):
+        self.pcm.clear()
+        first = asyncio.create_task(self.play())
+        second = None
+        try:
+            await self.wait_prepared()
+            second = asyncio.create_task(self.play(2))
+            async with asyncio.timeout(1):
+                while self.first.lifecycle._active != 2:
+                    await asyncio.sleep(0)
+            self.assertEqual(len(self.tokens), 2)
+            self.assertEqual(len(self.readers), 1)
+        finally:
+            self.pcm.set()
+            await asyncio.wait_for(asyncio.gather(
+                first, *([second] if second is not None else [])
+            ), 1)
+
+    async def test_cancelled_validation_preserves_identity(self):
+        entered = asyncio.Event()
+
+        async def observe():
+            entered.set()
+            await asyncio.Event().wait()
+
+        self.manager.media.check.side_effect = observe
+        task = asyncio.create_task(self.play())
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        self.assertIs(self.manager.current, self.first)
+        await self.available()
+
+    async def delayed_failure(self):
+        await self.play()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        reader = self.readers[0]
+        original = reader.close
+
+        async def close():
+            entered.set()
+            await release.wait()
+            await original()
+
+        reader.close = close
+        self.manager.media.check.return_value = CHANGED
+        task = asyncio.create_task(self.play(2))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+        except BaseException:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        return task, release
+
+    async def test_immediate_detachment(self):
+        task, release = await self.delayed_failure()
+        try:
+            self.assertIsNone(self.manager.current)
+            self.assertFalse(self.first.lifecycle._closed)
+            self.assertIsNone(await self.manager.coordinator.acquire_query())
+        finally:
+            release.set()
+            with self.assertRaises(session.DriveError):
+                await asyncio.wait_for(task, 1)
+        self.assertTrue(self.first.lifecycle._closed)
+        await self.available()
+
+    async def test_cancelled_deferred_cleanup(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = self.first.lifecycle.close
+
+        async def close():
+            entered.set()
+            await release.wait()
+            await original()
+
+        self.first.lifecycle.close = close
+        self.manager.media.check.return_value = CHANGED
+        task = asyncio.create_task(self.play())
+        replacement = None
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertIsNotNone(self.manager._cleanup)
+            self.manager.media.check.return_value = PRESENT
+            replacement = asyncio.create_task(self.manager.refresh())
+            await asyncio.sleep(0)
+            self.assertFalse(replacement.done())
+            release.set()
+            second = await asyncio.wait_for(replacement, 1)
+            self.assertGreater(second.generation, self.first.generation)
+        finally:
+            release.set()
+            await asyncio.gather(task, *([replacement] if replacement else []),
+                                 return_exceptions=True)
+
+    async def test_cleanup_failure_blocks_replacement(self):
+        original = self.first.lifecycle.close
+        self.first.lifecycle.close = AsyncMock(side_effect=RuntimeError("cleanup failed"))
+        self.manager.media.check.return_value = CHANGED
+        try:
+            with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+                await self.play()
+            self.assertIsNone(self.manager.current)
+            with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+                await self.manager.refresh()
+        finally:
+            # Restore only the deliberately injected test failure.
+            self.manager._cleanup = None
+            self.first.lifecycle.close = original
+            await original()
+
+    async def test_required_toc_skipped(self):
+        await self.play()
+        current = self.manager.current
+        self.manager.drive.query.side_effect = None
+        self.manager.drive.query.return_value = None
+        with self.assertRaisesRegex(session.DriveError, "Fresh CD TOC"):
+            await self.manager.refresh(require_toc=True)
+        self.assertIs(self.manager.current, current)
+        self.assertFalse(self.readers[0].closed)
+
+    async def test_retained_change_after_metadata_query(self):
+        self.manager.media.check.side_effect = [
+            PRESENT,
+            media.MediaObservation(media.DriveStatus.DISC_PRESENT, True, retained=True),
+            PRESENT,
+        ]
+        with self.assertRaises(session.DriveError):
+            await self.manager.refresh(force=True)
+        self.assertIsNone(self.manager.current)
+        self.assertTrue(self.first.lifecycle._closed)
