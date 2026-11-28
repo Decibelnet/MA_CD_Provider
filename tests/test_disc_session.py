@@ -70,7 +70,7 @@ class DiscSessionTests(unittest.IsolatedAsyncioTestCase):
         first = await self.manager.refresh()
         retained = media.MediaObservation(media.DriveStatus.DISC_PRESENT, True,
                                           retained=True)
-        self.manager.media.check.side_effect = [retained, PRESENT, PRESENT]
+        self.manager.media.check.side_effect = [retained, PRESENT, PRESENT, PRESENT]
         second = await self.manager.refresh()
         self.assertGreater(second.generation, first.generation)
         self.assertTrue(first.lifecycle._closed)
