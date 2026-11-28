@@ -424,5 +424,82 @@ class CleanupFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(reader._process, process)
 
 
+
+class TerminationRaceTests(unittest.IsolatedAsyncioTestCase):
+    async def check_race(self, *, producer=False, fallback=False, confirmed=True):
+        process = _FakeProcess(b"", 1024)
+        reading = asyncio.Event()
+        calls = []
+
+        async def read(size):
+            reading.set()
+            await asyncio.Future()
+
+        def terminate():
+            calls.append("terminate")
+            if not fallback:
+                raise ProcessLookupError("already exited")
+
+        def kill():
+            calls.append("kill")
+            raise ProcessLookupError("already exited")
+
+        async def wait():
+            calls.append("wait")
+            if fallback and "kill" not in calls:
+                raise TimeoutError("simulated timeout")
+            if confirmed:
+                process.returncode = 0
+            return 0
+
+        process.stdout.read = read
+        process.terminate = terminate
+        process.kill = kill
+        process.wait = wait
+        reader = SequentialCDReader("/dev/test", [(1, 1)])
+        if producer:
+            with patch.object(asyncio, "create_subprocess_exec", return_value=process):
+                task = asyncio.create_task(reader._read_sequentially(1))
+                try:
+                    await asyncio.wait_for(reading.wait(), 2)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 2)
+                finally:
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        else:
+            reader._process = process
+            if confirmed:
+                await asyncio.wait_for(reader.close(), 2)
+            else:
+                with self.assertRaisesRegex(RuntimeError, "termination was not confirmed"):
+                    await asyncio.wait_for(reader.close(), 2)
+        self.assertEqual(calls, ["terminate", "wait", "kill", "wait"]
+                         if fallback else ["terminate", "wait"])
+        if confirmed:
+            self.assertEqual(process.returncode, 0)
+            self.assertIsNone(reader._process)
+        else:
+            self.assertIsNone(process.returncode)
+            self.assertIs(reader._process, process)
+
+    async def test_producer_terminate_exit_race(self):
+        await self.check_race(producer=True)
+
+    async def test_producer_kill_exit_race(self):
+        await self.check_race(producer=True, fallback=True)
+
+    async def test_close_terminate_exit_race(self):
+        await self.check_race()
+
+    async def test_close_kill_exit_race(self):
+        await self.check_race(fallback=True)
+
+    async def test_signal_race_without_confirmed_exit(self):
+        await self.check_race(confirmed=False)
+
+
 if __name__ == "__main__":
     unittest.main()
