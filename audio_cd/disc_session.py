@@ -51,11 +51,12 @@ class DiscSessionManager:
         self._cleanup: asyncio.Task[None] | None = None
         self._closed = False
         self._failures: dict[int, asyncio.Task[None]] = {}
+        self._failed_generations: set[int] = set()
 
     @property
     def current(self) -> DiscSession | None:
         """Last validated session, not a fresh physical observation."""
-        if self._session is not None and self._session.generation in self._failures:
+        if self._session is not None and self._session.generation in self._failed_generations:
             return None
         return self._session
 
@@ -64,8 +65,9 @@ class DiscSessionManager:
         # for this generation even if normal cleanup advances the epoch.
         if self._closed or self._session is None or self._session.generation != generation:
             return
-        if generation in self._failures:
+        if generation in self._failed_generations:
             return
+        self._failed_generations.add(generation)
         task = asyncio.create_task(self.invalidate(generation))
         self._failures[generation] = task
 
@@ -77,7 +79,7 @@ class DiscSessionManager:
 
     async def _consume_failure(self) -> None:
         # Called under the session lock; never await the handler that needs it.
-        if self._session is not None and self._session.generation in self._failures:
+        if self._session is not None and self._session.generation in self._failed_generations:
             await self._invalidate()
 
     @staticmethod
@@ -96,6 +98,8 @@ class DiscSessionManager:
         """Detach identity synchronously while holding the session lock."""
         old = self._session
         self._session = None
+        if old is not None:
+            self._failed_generations.discard(old.generation)
         return old
 
     def _schedule_cleanup(self, old: DiscSession | None) -> None:
@@ -156,7 +160,7 @@ class DiscSessionManager:
             except DriveError:
                 await self._invalidate()
                 raise
-            if old is not None and old.generation in self._failures:
+            if old is not None and old.generation in self._failed_generations:
                 await self._consume_failure()
                 raise DriveError("CD extraction failed during refresh")
             if output is None:
@@ -175,7 +179,7 @@ class DiscSessionManager:
                 raise
             if not await self._observe():
                 raise DriveError("CD media changed or became unverified during TOC query")
-            if old is not None and old.generation in self._failures:
+            if old is not None and old.generation in self._failed_generations:
                 await self._consume_failure()
                 raise DriveError("CD extraction failed during refresh")
             disc_id = hashlib.sha256(output.encode()).hexdigest()[:12]
@@ -286,7 +290,7 @@ class DiscSessionManager:
     def _require_generation(self, generation: int | None) -> None:
         if generation is not None and (
             self._session is None or self._session.generation != generation
-            or generation in self._failures
+            or generation in self._failed_generations
         ):
             raise DriveError("Obsolete CD session")
 
