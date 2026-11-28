@@ -714,3 +714,160 @@ class FailureConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.manager.current)
         self.assertTrue(self.readers[0].closed)
         await self.available()
+
+
+class CombinedExtractionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.manager = session.DiscSessionManager(idle_timeout=90)
+        self.addAsyncCleanup(self.manager.close)
+        self.manager.media.check = AsyncMock(return_value=PRESENT)
+        self.manager.drive.query = AsyncMock(return_value=(
+            "  1. 75 [00:01.00] 0 [00:00.00]\n"
+            "  2. 75 [00:01.00] 75 [00:01.00]\n"
+        ))
+        self.first = await self.manager.refresh()
+        self.processes = []
+        self.commands = []
+        self.pcm = b"a" * 176400 + b"b" * 176400
+
+    def process(self, pcm, *, blocked=False, status=0):
+        class Process:
+            def __init__(self):
+                self.stdout = self
+                self.returncode = None
+                self.offset = 0
+                self.reading = asyncio.Event()
+                self.terminated = asyncio.Event()
+
+            async def read(self, size):
+                self.reading.set()
+                if blocked:
+                    await asyncio.Future()
+                chunk = pcm[self.offset:self.offset + min(size, 7777)]
+                self.offset += len(chunk)
+                return chunk
+
+            async def wait(self):
+                if self.returncode is None:
+                    self.returncode = status
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = -15
+                self.terminated.set()
+
+            def kill(self):
+                self.returncode = -9
+                self.terminated.set()
+
+        return Process()
+
+    def install(self, *outcomes):
+        pending = iter(outcomes)
+
+        async def spawn(*args, **kwargs):
+            self.commands.append(args)
+            outcome = next(pending)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            self.processes.append(outcome)
+            return outcome
+
+        patcher = patch.object(asyncio, "create_subprocess_exec", spawn)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def play(self, number=1, generation=None):
+        async def consume():
+            return b"".join([chunk async for chunk in self.manager.stream_track(
+                self.first.disc_id, number, expected_generation=generation
+            )])
+        return await asyncio.wait_for(consume(), 3)
+
+    async def settled(self):
+        async with asyncio.timeout(3):
+            while self.manager.current is not None or self.manager._failures:
+                await asyncio.sleep(0)
+        self.assertTrue(self.first.lifecycle._closed)
+        token = await asyncio.wait_for(self.manager.coordinator.acquire_query(), 2)
+        self.assertIsNotNone(token)
+        self.manager.coordinator.release(token)
+
+    async def test_short_extraction_invalidates_and_recovers(self):
+        failed = self.process(b"x")
+        good = self.process(self.pcm)
+        self.install(failed, good)
+        with self.assertRaises(RuntimeError):
+            await self.play()
+        await self.settled()
+        self.assertIsNotNone(failed.returncode)
+        second = await self.manager.refresh()
+        self.assertGreater(second.generation, self.first.generation)
+        with self.assertRaisesRegex(session.DriveError, "Obsolete"):
+            await self.play(generation=self.first.generation)
+        self.assertEqual(await self.play(generation=second.generation), self.pcm[:176400])
+        self.assertEqual(await self.play(2, second.generation), self.pcm[176400:])
+        self.assertEqual(len(self.commands), 2)
+
+    async def test_startup_failure_invalidates(self):
+        self.install(OSError("startup failed"))
+        with self.assertRaises(RuntimeError):
+            await self.play()
+        await self.settled()
+        self.assertEqual(len(self.commands), 1)
+
+    async def test_nonzero_exit_invalidates_even_after_complete_pcm(self):
+        failed = self.process(self.pcm, status=1)
+        self.install(failed)
+        # The first track may already be delivered when exit status arrives.
+        try:
+            await self.play()
+        except RuntimeError:
+            pass
+        await self.settled()
+        self.assertEqual(failed.returncode, 1)
+
+    async def test_normal_sequential_playback_preserves_generation(self):
+        process = self.process(self.pcm)
+        self.install(process)
+        self.assertEqual(await self.play(), self.pcm[:176400])
+        self.assertEqual(await self.play(2), self.pcm[176400:])
+        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(self.manager.current.generation, self.first.generation)
+        self.assertEqual(self.manager._failed_generations, set())
+        await self.manager.close()
+        self.assertEqual(process.returncode, 0)
+
+    async def test_cancelled_playback_terminates_without_invalidation(self):
+        process = self.process(b"", blocked=True)
+        self.install(process)
+        playing = asyncio.create_task(self.play())
+        try:
+            await asyncio.wait_for(process.reading.wait(), 2)
+            playing.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await playing
+            self.assertTrue(process.terminated.is_set())
+            self.assertEqual(self.manager.current.generation, self.first.generation)
+            self.assertEqual(self.manager._failed_generations, set())
+            token = await self.manager.coordinator.acquire_query()
+            self.assertIsNotNone(token)
+            self.manager.coordinator.release(token)
+        finally:
+            playing.cancel()
+            await asyncio.gather(playing, return_exceptions=True)
+
+    async def test_shutdown_terminates_without_failure_notification(self):
+        process = self.process(b"", blocked=True)
+        self.install(process)
+        playing = asyncio.create_task(self.play())
+        try:
+            await asyncio.wait_for(process.reading.wait(), 2)
+            await asyncio.wait_for(self.manager.close(), 3)
+            self.assertTrue(process.terminated.is_set())
+            self.assertIsNone(self.manager.current)
+            self.assertEqual(self.manager._failures, {})
+            self.assertEqual(self.manager._failed_generations, set())
+        finally:
+            playing.cancel()
+            await asyncio.gather(playing, return_exceptions=True)
