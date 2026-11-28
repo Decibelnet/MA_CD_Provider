@@ -113,3 +113,98 @@ class DriveAccessTests(unittest.IsolatedAsyncioTestCase):
         )), 2)
         self.assertEqual(active, 0)
         self.assertGreaterEqual(completed, 10)
+
+    async def test_reservation_available(self):
+        token = await self.gate.acquire_reservation()
+        self.assertIsNotNone(token)
+        self.gate.release(token)
+
+    async def test_reservation_waits_for_query(self):
+        await self.check_waiter(
+            await self.gate.acquire_query(), self.gate.acquire_reservation
+        )
+
+    async def test_reservation_waits_for_reader(self):
+        await self.check_waiter(
+            await self.gate.acquire_reader(), self.gate.acquire_reservation
+        )
+
+    async def test_query_skips_reservation(self):
+        token = await self.gate.acquire_reservation()
+        try:
+            self.assertIsNone(await self.gate.acquire_query())
+        finally:
+            self.gate.release(token)
+
+    async def test_promotion_preserves_token(self):
+        token = await self.gate.acquire_reservation()
+        self.gate.promote_reservation(token)
+        self.assertIsNone(await self.gate.acquire_query())
+        self.gate.release(token)
+        query = await self.gate.acquire_query()
+        self.assertIsNotNone(query)
+        self.gate.release(query)
+
+    async def test_promotion_does_not_unblock_waiters(self):
+        token = await self.gate.acquire_reservation()
+        tasks = [
+            asyncio.create_task(self.gate.acquire_reader()),
+            asyncio.create_task(self.gate.acquire_reservation()),
+        ]
+        try:
+            await asyncio.sleep(0)
+            self.assertTrue(all(not task.done() for task in tasks))
+            self.gate.promote_reservation(token)
+            await asyncio.sleep(0)
+            self.assertTrue(all(not task.done() for task in tasks))
+            self.assertIsNone(await self.gate.acquire_query())
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.gate.release(token)
+
+    async def test_invalid_and_duplicate_promotion(self):
+        token = await self.gate.acquire_reservation()
+        with self.assertRaises(RuntimeError):
+            self.gate.promote_reservation(object())
+        self.gate.promote_reservation(token)
+        with self.assertRaises(RuntimeError):
+            self.gate.promote_reservation(token)
+        self.gate.release(token)
+        query = await self.gate.acquire_query()
+        with self.assertRaises(RuntimeError):
+            self.gate.promote_reservation(query)
+        self.gate.release(query)
+        with self.assertRaises(RuntimeError):
+            self.gate.promote_reservation(token)
+
+    async def test_reservation_cancellation_and_release(self):
+        owner = await self.gate.acquire_reservation()
+        waiter = asyncio.create_task(self.gate.acquire_reservation())
+        await asyncio.sleep(0)
+        self.assertFalse(waiter.done())
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        self.gate.release(owner)
+
+        acquired = asyncio.Event()
+
+        async def worker():
+            token = await self.gate.acquire_reservation()
+            try:
+                acquired.set()
+                await asyncio.Event().wait()
+            finally:
+                self.gate.release(token)
+
+        task = asyncio.create_task(worker())
+        try:
+            await asyncio.wait_for(acquired.wait(), 1)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        query = await asyncio.wait_for(self.gate.acquire_query(), 1)
+        self.assertIsNotNone(query)
+        self.gate.release(query)
