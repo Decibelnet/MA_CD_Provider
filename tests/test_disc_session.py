@@ -871,3 +871,94 @@ class CombinedExtractionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             playing.cancel()
             await asyncio.gather(playing, return_exceptions=True)
+
+
+class CombinedMediaCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await PlaybackTests.asyncSetUp(self)
+        self.first.lifecycle.idle_timeout = 90
+        self.manager.media = media.MediaStatus()
+        self.manager.cache_seconds = 120
+
+    stream = PlaybackTests.stream
+    play = PlaybackTests.play
+    available = PlaybackTests.available
+
+    async def cancel_observation(self, operation, observation, *, playback=False):
+        import threading
+
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        calls = []
+
+        def read(device):
+            calls.append(device)
+            if len(calls) == 1:
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(5):
+                    raise RuntimeError("media worker timed out")
+                return observation
+            return PRESENT
+
+        with patch.object(media, "_read_media", side_effect=read):
+            task = asyncio.create_task(operation())
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                if playback:
+                    self.assertIsNotNone(self.first.lifecycle._ownership)
+                    self.assertIsNone(await self.manager.coordinator.acquire_query())
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+                self.assertIs(self.manager.current, self.first)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(self.tokens), 1)
+                self.assertEqual(self.readers, [])
+                self.assertIsNone(self.first.lifecycle._manager)
+                self.assertIsNone(self.first.lifecycle._ownership)
+                self.assertFalse(self.manager._failed_generations)
+                await self.available()
+            finally:
+                release.set()
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            # Keep the worker patch installed until the retained result and
+            # subsequent fresh observations have been consumed.
+            if observation == CHANGED and playback:
+                with self.assertRaises(session.DriveError):
+                    await asyncio.wait_for(self.play(
+                        expected_generation=self.first.generation), 5)
+                self.assertIsNone(self.manager.current)
+                self.assertEqual(self.readers, [])
+                self.assertEqual(len(self.tokens), 1)
+                await self.available()
+            if observation == CHANGED:
+                second = await asyncio.wait_for(self.manager.refresh(), 5)
+                self.assertEqual(second.generation, self.first.generation + 1)
+                self.assertEqual(second.disc_id, self.first.disc_id)
+                self.assertTrue(self.first.lifecycle._closed)
+                self.assertIsNot(second.lifecycle, self.first.lifecycle)
+                self.assertEqual(len(self.tokens), 2)
+            else:
+                result = await asyncio.wait_for(self.play(
+                    expected_generation=self.first.generation), 5)
+                self.assertEqual(len(result), 176401)
+                self.assertEqual(self.manager.current.generation,
+                                 self.first.generation)
+                self.assertIs(self.manager.current.lifecycle, self.first.lifecycle)
+                self.assertEqual(len(self.readers), 1)
+                self.assertEqual(len(self.tokens), 2)
+            self.assertGreaterEqual(len(calls), 2)
+            self.assertFalse(self.manager._failures)
+            self.assertFalse(self.manager._failed_generations)
+
+    async def test_cancelled_refresh_retains_media_change(self):
+        await self.cancel_observation(self.manager.refresh, CHANGED)
+
+    async def test_cancelled_playback_retains_unchanged_observation(self):
+        await self.cancel_observation(self.play, PRESENT, playback=True)
+
+    async def test_cancelled_playback_retains_media_change(self):
+        await self.cancel_observation(self.play, CHANGED, playback=True)
