@@ -281,8 +281,7 @@ class DiscSessionManager:
                 track_number, seek_position, validate=validate, on_prepared=prepared,
             )) as stream:
                 async for chunk in stream:
-                    if self._closed:
-                        raise DriveError("Disc session manager is closed")
+                    self._require_generation(session.generation)
                     yield chunk
         finally:
             if locked:
