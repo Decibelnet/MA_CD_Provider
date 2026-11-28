@@ -179,7 +179,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         owner = self
 
         class Reader:
-            def __init__(self, device, tracks):
+            def __init__(self, device, tracks, *, on_failure=None):
+                self.on_failure = on_failure
                 self.closed = False
                 owner.readers.append(self)
 
