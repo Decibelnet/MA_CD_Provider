@@ -452,3 +452,117 @@ class ReservationLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(closing, 1)
         self.assertIsNone(self.lifecycle._manager)
         await self.available()
+
+
+class FailureEpochTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        manager_module = importlib.import_module("cd_lifecycle_test.reader_manager")
+
+        class ReportingReader(SimulatedReader):
+            def __init__(self, device, tracks, *, on_failure=None):
+                super().__init__(device, tracks)
+                self.on_failure = on_failure
+
+        patcher = patch.object(manager_module, "SequentialCDReader", ReportingReader)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.notifications = []
+        self.gate = module.DriveAccessCoordinator()
+        self.lifecycle = CDLifecycle(
+            "fake", [(1, 1), (2, 1), (3, 1)], idle_timeout=90,
+            coordinator=self.gate,
+            on_failure=lambda epoch, error: self.notifications.append((epoch, error)),
+        )
+        self.addAsyncCleanup(self.lifecycle.close)
+
+    async def consume(self, number=1):
+        async def validate(new, token):
+            if new:
+                self.gate.validate_reservation(token)
+            else:
+                self.assertIsNone(token)
+
+        async def read():
+            return [chunk async for chunk in self.lifecycle.stream_track(
+                number, validate=validate
+            )]
+
+        self.assertEqual(await asyncio.wait_for(read(), 2), [b"pcm"])
+
+    async def test_current_failure_carries_epoch_and_error(self):
+        await self.consume()
+        error = RuntimeError("extraction failed")
+        self.lifecycle._manager._reader.on_failure(error)
+        self.assertEqual(self.notifications, [(self.lifecycle._epoch, error)])
+
+    async def test_consecutive_failure_preserves_epoch(self):
+        await self.consume()
+        epoch = self.lifecycle._epoch
+        reader = self.lifecycle._manager._reader
+        await self.consume(2)
+        self.assertIs(self.lifecycle._manager._reader, reader)
+        self.assertEqual(self.lifecycle._epoch, epoch)
+        error = RuntimeError("consecutive failure")
+        reader.on_failure(error)
+        self.assertEqual(self.notifications, [(epoch, error)])
+
+    async def test_replacement_failure_uses_new_epoch(self):
+        await self.consume()
+        old = self.lifecycle._manager._reader
+        epoch = self.lifecycle._epoch
+        await self.consume(3)
+        current = self.lifecycle._manager._reader
+        self.assertTrue(old.closed)
+        self.assertGreater(self.lifecycle._epoch, epoch)
+        old.on_failure(RuntimeError("obsolete"))
+        self.assertEqual(self.notifications, [])
+        error = RuntimeError("replacement failure")
+        current.on_failure(error)
+        self.assertEqual(self.notifications, [(self.lifecycle._epoch, error)])
+
+    async def test_expired_manager_notification_ignored(self):
+        self.lifecycle.idle_timeout = 0.01
+        await self.consume()
+        old = self.lifecycle._manager
+        reader = old._reader
+        await asyncio.wait_for(self.lifecycle._timer, 2)
+        self.assertIsNone(self.lifecycle._manager)
+        self.lifecycle.idle_timeout = 90
+        await self.consume()
+        self.assertIsNot(self.lifecycle._manager, old)
+        # Invoke the lifecycle-facing callback directly to isolate its guard
+        # from the already-tested reader manager identity guard.
+        old._on_failure(reader, RuntimeError("obsolete manager"))
+        self.assertEqual(self.notifications, [])
+        error = RuntimeError("current manager")
+        self.lifecycle._manager._reader.on_failure(error)
+        self.assertEqual(self.notifications, [(self.lifecycle._epoch, error)])
+
+    async def test_normal_idle_expiry_and_shutdown_do_not_notify(self):
+        self.lifecycle.idle_timeout = 0.01
+        await self.consume()
+        await asyncio.wait_for(self.lifecycle._timer, 2)
+        self.assertIsNone(self.lifecycle._manager)
+        token = await asyncio.wait_for(self.gate.acquire_query(), 2)
+        self.assertIsNotNone(token)
+        self.gate.release(token)
+        self.lifecycle.idle_timeout = 90
+        await self.consume()
+        await asyncio.wait_for(self.lifecycle.close(), 2)
+        self.assertEqual(self.notifications, [])
+        self.assertIsNone(self.lifecycle._ownership)
+
+    async def test_closed_lifecycle_ignores_manager_notification(self):
+        await self.consume()
+        manager = self.lifecycle._manager
+        reader = manager._reader
+        original_close = manager.close
+
+        async def close_with_notification():
+            manager._on_failure(reader, RuntimeError("during shutdown"))
+            await original_close()
+
+        with patch.object(manager, "close", close_with_notification):
+            await asyncio.wait_for(self.lifecycle.close(), 2)
+        manager._on_failure(reader, RuntimeError("after shutdown"))
+        self.assertEqual(self.notifications, [])
