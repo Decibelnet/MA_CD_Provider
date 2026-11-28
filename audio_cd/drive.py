@@ -64,19 +64,17 @@ class CDDrive:
             cleanup = asyncio.create_task(
                 self._finish_query(startup, communication, token, reservation)
             )
-            if reservation is None:
-                await asyncio.shield(cleanup)
-            else:
-                # Borrowed ownership cannot be returned before cleanup.
-                cancelled = False
-                while not cleanup.done():
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        cancelled = True
-                cleanup.result()
-                if cancelled:
-                    raise asyncio.CancelledError
+            # Neither ordinary nor borrowed ownership may outlive the
+            # query caller, including during repeated cancellation.
+            cancelled = False
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+            cleanup.result()
+            if cancelled:
+                raise asyncio.CancelledError
 
     async def _finish_query(self, startup, communication, token, reservation) -> None:
         """Keep ownership until startup and physical process cleanup finish."""
