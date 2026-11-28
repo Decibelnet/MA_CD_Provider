@@ -297,11 +297,13 @@ class SequentialCDReader:
         finally:
             process = self._process
             if process is not None and process.returncode is None:
-                process.terminate()
+                with contextlib.suppress(ProcessLookupError):
+                    process.terminate()
                 try:
                     await asyncio.wait_for(process.wait(), timeout=2)
                 except TimeoutError:
-                    process.kill()
+                    with contextlib.suppress(ProcessLookupError):
+                        process.kill()
                     await process.wait()
             # Retain the handle if termination or waiting raises.
             if process is not None and process.returncode is None:
@@ -339,11 +341,13 @@ class SequentialCDReader:
                 producer_error = err
         process = self._process
         if process is not None and process.returncode is None:
-            process.terminate()
+            with contextlib.suppress(ProcessLookupError):
+                process.terminate()
             try:
                 await asyncio.wait_for(process.wait(), timeout=2)
             except TimeoutError:
-                process.kill()
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
                 await process.wait()
         if process is not None and process.returncode is None:
             raise RuntimeError("CD subprocess termination was not confirmed")
