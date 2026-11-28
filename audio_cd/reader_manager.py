@@ -46,11 +46,14 @@ class CDReaderManager:
     async def stream_track(
         self, track_number: int, seek_position: int = 0,
         *, before_start: Callable[[bool], Awaitable[None]] | None = None,
+        on_prepared: Callable[[], None] | None = None,
     ) -> AsyncGenerator[bytes]:
         """Stream a track, restarting for nonconsecutive requests or seeks.
 
         The optional hook runs under the manager lock after any replacement
         cleanup. It must not acquire upstream locks or reenter this manager.
+        on_prepared signals scheduled consumer registration, not PCM readiness.
+        It runs synchronously under the manager lock.
         """
         if seek_position < 0:
             raise ValueError("Seek position must not be negative")
@@ -88,6 +91,16 @@ class CDReaderManager:
                 # lock while waiting for audio (which may need another consumer).
                 first = asyncio.create_task(anext(stream))
                 await asyncio.sleep(0)
+                if on_prepared is not None:
+                    # The sequential reader registers before its first await.
+                    # Surface immediate registration failures before signalling.
+                    if first.done() and not first.cancelled():
+                        error = first.exception()
+                        if error is not None and not isinstance(error, StopAsyncIteration):
+                            raise error
+                    if first.cancelled():
+                        raise asyncio.CancelledError
+                    on_prepared()
 
             skip = seek_position * 176400
             async with aclosing(stream):
