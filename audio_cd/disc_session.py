@@ -85,7 +85,8 @@ class DiscSessionManager:
         await self._await_cleanup()
 
     async def _observe(self) -> bool:
-        """Process retained events before accepting a fresh observation."""
+        """Require a fresh observation without forgetting adverse retained events."""
+        unchanged = True
         while True:
             observation = await self.media.check()
             verified = (
@@ -94,9 +95,10 @@ class DiscSessionManager:
                 and observation.changed is not None
             )
             if not verified or observation.changed:
+                unchanged = False
                 await self._invalidate()
             if not observation.retained:
-                return verified and not observation.changed
+                return unchanged
 
     async def refresh(self, *, force: bool = False,
                       require_toc: bool = False,
