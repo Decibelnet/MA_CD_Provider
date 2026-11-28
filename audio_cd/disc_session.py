@@ -124,10 +124,14 @@ class DiscSessionManager:
                 return old
             try:
                 output = await self.drive.query()
-                if output is None:
-                    if old is not None and not require_toc:
-                        return old
-                    raise DriveError("Fresh CD TOC is unavailable during extraction")
+            except DriveError:
+                await self._invalidate()
+                raise
+            if output is None:
+                if old is not None and not require_toc:
+                    return old
+                raise DriveError("Fresh CD TOC is unavailable during extraction")
+            try:
                 toc = tuple(parse_toc(output))
                 if not any(t.duration for t in toc):
                     raise DriveError("No audio tracks were found on the inserted disc")
