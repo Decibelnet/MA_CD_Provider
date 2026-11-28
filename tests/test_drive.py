@@ -147,19 +147,62 @@ class DriveTests(unittest.IsolatedAsyncioTestCase):
         proc.defer_exit = True
         self.spawn.return_value = proc
         query = asyncio.create_task(self.drive.query())
-        await asyncio.wait_for(proc.entered.wait(), 1)
-        query.cancel()
-        await asyncio.wait_for(proc.terminated.wait(), 1)
-        query.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await query
-        reader = asyncio.create_task(self.gate.acquire_reader())
-        await asyncio.sleep(0)
-        self.assertFalse(reader.done())
-        proc.returncode = -15
-        proc.ready.set()
-        token = await asyncio.wait_for(reader, 1)
-        self.gate.release(token)
+        reader = None
+        try:
+            await asyncio.wait_for(proc.entered.wait(), 1)
+            query.cancel()
+            await asyncio.wait_for(proc.terminated.wait(), 1)
+            for _ in range(3):
+                query.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(query.done())
+            reader = asyncio.create_task(self.gate.acquire_reader())
+            await asyncio.sleep(0)
+            self.assertFalse(reader.done())
+        finally:
+            proc.returncode = -15
+            proc.ready.set()
+            await asyncio.gather(query, return_exceptions=True)
+            if reader is not None:
+                token = await asyncio.wait_for(reader, 1)
+                self.gate.release(token)
+            await asyncio.wait_for(self.available(), 1)
+        self.assertTrue(query.cancelled())
+        self.assertEqual(proc.returncode, -15)
+
+    async def test_repeated_cancellation_during_query_startup(self):
+        proc = FakeProcess(blocked=True)
+        entered = asyncio.Event()
+        proceed = asyncio.Event()
+
+        async def spawn(*args, **kwargs):
+            entered.set()
+            await proceed.wait()
+            return proc
+
+        self.spawn.side_effect = spawn
+        query = asyncio.create_task(self.drive.query())
+        reader = None
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            query.cancel()
+            await asyncio.sleep(0)
+            for _ in range(3):
+                query.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(query.done())
+            reader = asyncio.create_task(self.gate.acquire_reader())
+            await asyncio.sleep(0)
+            self.assertFalse(reader.done())
+        finally:
+            proceed.set()
+            await asyncio.gather(query, return_exceptions=True)
+            if reader is not None:
+                token = await asyncio.wait_for(reader, 1)
+                self.gate.release(token)
+            await asyncio.wait_for(self.available(), 1)
+        self.assertTrue(query.cancelled())
+        self.assertEqual(proc.returncode, -15)
 
     async def test_cleanup_failure_retains_ownership(self):
         proc = FakeProcess(blocked=True)
