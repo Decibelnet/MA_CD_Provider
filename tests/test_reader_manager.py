@@ -83,3 +83,133 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(FakeReader.instances[0].closed)
         with self.assertRaisesRegex(module.SequentialReaderError, "manager is closed"):
             await self.read(2)
+
+    async def read_validated(self, number, callback, seek=0):
+        return b"".join([
+            c async for c in self.manager.stream_track(
+                number, seek, before_start=callback
+            )
+        ])
+
+    async def test_hook_first_and_consecutive(self):
+        calls = []
+
+        async def validate(new_reader):
+            calls.append(new_reader)
+            self.assertEqual(len(FakeReader.instances), 0 if new_reader else 1)
+
+        await self.read_validated(1, validate)
+        await self.read_validated(2, validate)
+        self.assertEqual(calls, [True, False])
+        self.assertEqual(len(FakeReader.instances), 1)
+
+    async def test_hook_after_replacement_cleanup(self):
+        await self.read(1)
+        calls = []
+
+        async def validate(new_reader):
+            self.assertTrue(new_reader)
+            self.assertTrue(all(r.closed for r in FakeReader.instances))
+            calls.append(len(FakeReader.instances))
+
+        for number, seek in ((3, 0), (2, 0), (2, 0), (3, 1)):
+            await self.read_validated(number, validate, seek)
+        self.assertEqual(calls, [1, 2, 3, 4])
+        self.assertEqual(len(FakeReader.instances), 5)
+
+    async def test_hook_failure_prevents_new_reader(self):
+        await self.read(1)
+
+        async def reject(new_reader):
+            raise RuntimeError("validation failed")
+
+        with self.assertRaisesRegex(RuntimeError, "validation failed"):
+            await self.read_validated(3, reject)
+        self.assertEqual(len(FakeReader.instances), 1)
+        self.assertTrue(FakeReader.instances[0].closed)
+        await self.read(3)
+        self.assertEqual(len(FakeReader.instances), 2)
+
+    async def test_hook_failure_prevents_reuse(self):
+        await self.read(1)
+
+        async def reject(new_reader):
+            self.assertFalse(new_reader)
+            raise RuntimeError("validation failed")
+
+        with self.assertRaisesRegex(RuntimeError, "validation failed"):
+            await self.read_validated(2, reject)
+        self.assertEqual(self.manager._last_index, 0)
+        self.assertEqual(len(FakeReader.instances), 1)
+        await self.read(2)
+        self.assertEqual(len(FakeReader.instances), 1)
+
+    async def test_hook_cancellation_prevents_start(self):
+        entered = asyncio.Event()
+
+        async def validate(new_reader):
+            entered.set()
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(self.read_validated(1, validate))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(task.cancelled())
+        self.assertEqual(FakeReader.instances, [])
+        await self.read(1)
+        self.assertEqual(len(FakeReader.instances), 1)
+
+    async def test_cleanup_failure_prevents_hook(self):
+        await self.read(1)
+        reader = FakeReader.instances[0]
+        calls = []
+
+        async def fail():
+            raise RuntimeError("cleanup failed")
+
+        async def validate(new_reader):
+            calls.append(new_reader)
+
+        with patch.object(reader, "close", fail):
+            with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+                await self.read_validated(3, validate)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(FakeReader.instances), 1)
+        self.assertIs(self.manager._reader, reader)
+
+    async def test_hook_serializes_competing_requests(self):
+        entered = asyncio.Event()
+        proceed = asyncio.Event()
+        calls = []
+
+        async def first(new_reader):
+            calls.append(new_reader)
+            entered.set()
+            await proceed.wait()
+
+        async def second(new_reader):
+            calls.append(new_reader)
+
+        a = asyncio.create_task(self.read_validated(1, first))
+        b = None
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            b = asyncio.create_task(self.read_validated(2, second))
+            await asyncio.sleep(0)
+            self.assertEqual(calls, [True])
+            self.assertEqual(FakeReader.instances, [])
+            self.assertFalse(b.done())
+            proceed.set()
+            await asyncio.wait_for(asyncio.gather(a, b), 1)
+            self.assertEqual(calls, [True, False])
+            self.assertEqual(len(FakeReader.instances), 1)
+        finally:
+            proceed.set()
+            tasks = [t for t in (a, b) if t is not None]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
