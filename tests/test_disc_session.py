@@ -459,3 +459,99 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             await self.manager.refresh(force=True)
         self.assertIsNone(self.manager.current)
         self.assertTrue(self.first.lifecycle._closed)
+
+
+class AutomaticFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # Reuse the playback fixture, not its test methods.
+        await PlaybackTests.asyncSetUp(self)
+        self.first.lifecycle.idle_timeout = 90
+
+    stream = PlaybackTests.stream
+    play = PlaybackTests.play
+    available = PlaybackTests.available
+
+    async def start(self, number=1):
+        await asyncio.wait_for(self.play(number), 2)
+        return self.readers[-1]
+
+    def report(self, reader):
+        reader.on_failure(RuntimeError("extraction failed"))
+        return self.manager._failures[self.first.generation]
+
+    async def test_automatic_invalidation_and_recovery(self):
+        reader = await self.start()
+        handler = self.report(reader)
+        self.assertIsNone(self.manager.current)
+        await asyncio.wait_for(asyncio.shield(handler), 2)
+        self.assertTrue(reader.closed)
+        self.assertTrue(self.first.lifecycle._closed)
+        await self.available()
+        second = await asyncio.wait_for(self.manager.refresh(), 2)
+        self.assertEqual(second.disc_id, self.first.disc_id)
+        self.assertGreater(second.generation, self.first.generation)
+        self.assertIsNot(second.lifecycle, self.first.lifecycle)
+
+    async def test_immediate_unavailability_and_ownership_until_cleanup(self):
+        reader = await self.start()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = reader.close
+
+        async def delayed_close():
+            entered.set()
+            await release.wait()
+            await original()
+
+        reader.close = delayed_close
+        handler = self.report(reader)
+        try:
+            self.assertIsNone(self.manager.current)
+            await asyncio.wait_for(entered.wait(), 2)
+            self.assertFalse(reader.closed)
+            self.assertIsNone(await self.manager.coordinator.acquire_query())
+            self.assertFalse(handler.done())
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.shield(handler), 2)
+        self.assertTrue(reader.closed)
+        await self.available()
+
+    async def test_duplicate_failure_schedules_only_one_handler(self):
+        reader = await self.start()
+        handler = self.report(reader)
+        reader.on_failure(RuntimeError("duplicate"))
+        self.assertIs(self.manager._failures[self.first.generation], handler)
+        self.assertEqual(len(self.manager._failures), 1)
+        await asyncio.wait_for(asyncio.shield(handler), 2)
+        self.assertIsNone(self.manager.current)
+
+    async def test_obsolete_generation_notification_ignored(self):
+        reader = await self.start()
+        await asyncio.wait_for(asyncio.shield(self.report(reader)), 2)
+        second = await asyncio.wait_for(self.manager.refresh(), 2)
+        # Bypass upstream guards to isolate the session generation guard.
+        self.first.lifecycle._on_failure(1, RuntimeError("obsolete generation"))
+        self.assertIs(self.manager.current, second)
+        self.assertNotIn(self.first.generation, self.manager._failures)
+
+    async def test_normal_completion_and_replacement_preserve_generation(self):
+        old = await self.start()
+        await self.start(2)
+        self.assertIs(self.readers[-1], old)
+        current = await self.start(1)
+        self.assertIsNot(current, old)
+        self.assertTrue(old.closed)
+        old.on_failure(RuntimeError("obsolete reader"))
+        self.assertEqual(self.manager.current.generation, self.first.generation)
+        self.assertEqual(self.manager._failures, {})
+        self.assertEqual(self.manager._failed_generations, set())
+
+    async def test_idle_expiry_preserves_session(self):
+        self.first.lifecycle.idle_timeout = 0.01
+        reader = await self.start()
+        await asyncio.wait_for(self.first.lifecycle._timer, 2)
+        self.assertTrue(reader.closed)
+        await self.available()
+        self.assertEqual(self.manager.current.generation, self.first.generation)
+        self.assertEqual(self.manager._failed_generations, set())
