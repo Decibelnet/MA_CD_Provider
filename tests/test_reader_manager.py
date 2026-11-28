@@ -213,3 +213,60 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_prepared_before_pcm(self):
+        registered = asyncio.Event()
+        prepared = asyncio.Event()
+        pcm = asyncio.Event()
+
+        async def blocked_stream(reader, number):
+            registered.set()
+            await pcm.wait()
+            yield b"pcm"
+
+        def signal():
+            self.assertTrue(registered.is_set())
+            prepared.set()
+
+        with patch.object(FakeReader, "stream_track", blocked_stream):
+            stream = self.manager.stream_track(1, on_prepared=signal)
+            task = asyncio.create_task(anext(stream))
+            try:
+                await asyncio.wait_for(prepared.wait(), 1)
+                self.assertFalse(task.done())
+                pcm.set()
+                self.assertEqual(await asyncio.wait_for(task, 1), b"pcm")
+            finally:
+                pcm.set()
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await stream.aclose()
+
+    async def test_prepared_not_signalled_on_validation_failure(self):
+        calls = []
+
+        async def reject(new_reader):
+            raise RuntimeError("validation failed")
+
+        with self.assertRaisesRegex(RuntimeError, "validation failed"):
+            async for _ in self.manager.stream_track(
+                1, before_start=reject, on_prepared=lambda: calls.append(True)
+            ):
+                pass
+        self.assertEqual(calls, [])
+
+    async def test_prepared_not_signalled_on_registration_failure(self):
+        calls = []
+
+        async def fail(reader, number):
+            raise module.SequentialReaderError("registration failed")
+            yield b""
+
+        with patch.object(FakeReader, "stream_track", fail):
+            with self.assertRaisesRegex(module.SequentialReaderError, "registration failed"):
+                async for _ in self.manager.stream_track(
+                    1, on_prepared=lambda: calls.append(True)
+                ):
+                    pass
+        self.assertEqual(calls, [])
