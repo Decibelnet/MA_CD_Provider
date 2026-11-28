@@ -81,3 +81,24 @@ class MediaStatus:
                 raise
             self._pending = None
             return replace(result, retained=True) if retained else result
+
+
+    async def settle(self) -> None:
+        """Drain a retained observation without starting another worker."""
+        async with self._lock:
+            task = self._pending
+            if task is None:
+                return
+            cancelled = False
+            try:
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                task.result()
+            finally:
+                if task.done():
+                    self._pending = None
+            if cancelled:
+                raise asyncio.CancelledError
