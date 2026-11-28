@@ -180,3 +180,142 @@ class DriveTests(unittest.IsolatedAsyncioTestCase):
         reader.cancel()
         await asyncio.gather(reader, return_exceptions=True)
         proc.ready.set()
+
+    async def test_reserved_query_retains_token(self):
+        token = await self.gate.acquire_reservation()
+        self.spawn.return_value = FakeProcess()
+        self.assertEqual(await self.drive.query(reservation=token), "TOC")
+        self.assertIsNone(await self.drive.query())
+        self.spawn.assert_awaited_once()
+        self.gate.promote_reservation(token)
+        self.gate.release(token)
+        await self.available()
+
+    async def test_invalid_reservation_rejected(self):
+        token = await self.gate.acquire_reservation()
+        with self.assertRaises(RuntimeError):
+            await self.drive.query(reservation=object())
+        self.gate.promote_reservation(token)
+        with self.assertRaises(RuntimeError):
+            await self.drive.query(reservation=token)
+        self.gate.release(token)
+        with self.assertRaises(RuntimeError):
+            await self.drive.query(reservation=token)
+        with self.assertRaises(RuntimeError):
+            await module.CDDrive("fake").query(reservation=token)
+        self.spawn.assert_not_called()
+
+    async def test_reserved_query_blocks_release_promotion_and_overlap(self):
+        token = await self.gate.acquire_reservation()
+        proc = FakeProcess(blocked=True)
+        self.spawn.return_value = proc
+        task = asyncio.create_task(self.drive.query(reservation=token))
+        try:
+            await asyncio.wait_for(proc.entered.wait(), 1)
+            with self.assertRaises(RuntimeError):
+                self.gate.release(token)
+            with self.assertRaises(RuntimeError):
+                self.gate.promote_reservation(token)
+            with self.assertRaises(RuntimeError):
+                await self.drive.query(reservation=token)
+            self.assertIsNone(await self.drive.query())
+            self.spawn.assert_awaited_once()
+        finally:
+            proc.ready.set()
+            await task
+            self.gate.release(token)
+
+    async def test_reserved_query_nonzero_exit(self):
+        token = await self.gate.acquire_reservation()
+        self.spawn.return_value = FakeProcess(code=1)
+        with self.assertRaises(module.DriveError):
+            await self.drive.query(reservation=token)
+        self.assertIsNone(await self.drive.query())
+        self.gate.release(token)
+        await self.available()
+
+    async def test_reserved_query_missing_executable(self):
+        token = await self.gate.acquire_reservation()
+        self.spawn.side_effect = FileNotFoundError()
+        with self.assertRaises(module.DriveError):
+            await self.drive.query(reservation=token)
+        self.gate.release(token)
+        await self.available()
+
+    async def test_reserved_query_repeated_cancellation(self):
+        token = await self.gate.acquire_reservation()
+        proc = FakeProcess(blocked=True)
+        proc.defer_exit = True
+        self.spawn.return_value = proc
+        task = asyncio.create_task(self.drive.query(reservation=token))
+        try:
+            await asyncio.wait_for(proc.entered.wait(), 1)
+            task.cancel()
+            await asyncio.wait_for(proc.terminated.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            with self.assertRaises(RuntimeError):
+                self.gate.release(token)
+            with self.assertRaises(RuntimeError):
+                self.gate.promote_reservation(token)
+        finally:
+            proc.returncode = -15
+            proc.ready.set()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(task.cancelled())
+        self.gate.release(token)
+        await self.available()
+
+    async def test_reserved_query_cancelled_startup(self):
+        token = await self.gate.acquire_reservation()
+        proc = FakeProcess(blocked=True)
+        entered = asyncio.Event()
+        proceed = asyncio.Event()
+
+        async def spawn(*args, **kwargs):
+            entered.set()
+            await proceed.wait()
+            return proc
+
+        self.spawn.side_effect = spawn
+        task = asyncio.create_task(self.drive.query(reservation=token))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            with self.assertRaises(RuntimeError):
+                self.gate.release(token)
+        finally:
+            proceed.set()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(task.cancelled())
+        self.assertEqual(proc.returncode, -15)
+        self.gate.release(token)
+        await self.available()
+
+    async def test_reserved_query_cleanup_failure_blocks_release(self):
+        token = await self.gate.acquire_reservation()
+        proc = FakeProcess(blocked=True)
+        self.spawn.return_value = proc
+
+        def fail():
+            raise RuntimeError("cleanup failed")
+
+        proc.terminate = fail
+        task = asyncio.create_task(self.drive.query(reservation=token))
+        await asyncio.wait_for(proc.entered.wait(), 1)
+        task.cancel()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+                await task
+            with self.assertRaises(RuntimeError):
+                self.gate.release(token)
+            with self.assertRaises(RuntimeError):
+                self.gate.promote_reservation(token)
+            self.assertIsNone(await self.drive.query())
+        finally:
+            proc.ready.set()
