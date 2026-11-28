@@ -68,13 +68,20 @@ class DiscSessionManager:
             await asyncio.shield(self._cleanup)
             self._cleanup = None
 
-    async def _invalidate(self) -> None:
-        # No suspension between detaching the session and scheduling cleanup.
+    def _detach(self) -> DiscSession | None:
+        """Detach identity synchronously while holding the session lock."""
         old = self._session
         self._session = None
+        return old
+
+    def _schedule_cleanup(self, old: DiscSession | None) -> None:
         if old is not None:
+            assert self._cleanup is None
             self._cleanup = asyncio.create_task(old.lifecycle.close())
             self._cleanup.add_done_callback(self._observe_cleanup)
+
+    async def _invalidate(self) -> None:
+        self._schedule_cleanup(self._detach())
         await self._await_cleanup()
 
     async def _observe(self) -> bool:
@@ -190,7 +197,7 @@ class DiscSessionManager:
         """Bind playback to a current session and validate before extraction."""
         await self._lock.acquire()
         locked = True
-        validation_failed = False
+        detached: DiscSession | None = None
 
         def prepared() -> None:
             nonlocal locked
@@ -207,11 +214,15 @@ class DiscSessionManager:
                 raise DriveError("Requested CD session is unavailable")
 
             async def validate(new_reader: bool, reservation: object | None) -> None:
-                nonlocal validation_failed
+                nonlocal detached
                 try:
                     await self._validate_playback(session, new_reader, reservation)
-                except BaseException:
-                    validation_failed = True
+                except asyncio.CancelledError:
+                    # Cancellation alone is not evidence of a media change.
+                    # MediaStatus retains any unfinished physical observation.
+                    raise
+                except Exception:
+                    detached = self._detach()
                     raise
 
             async with aclosing(session.lifecycle.stream_track(
@@ -223,8 +234,8 @@ class DiscSessionManager:
             if locked:
                 try:
                     # The downstream generator has unwound before cleanup.
-                    if validation_failed:
-                        await self._invalidate()
+                    self._schedule_cleanup(detached)
+                    await self._await_cleanup()
                 finally:
                     self._lock.release()
 
