@@ -327,9 +327,16 @@ class SequentialCDReader:
                 queue.get_nowait()
             if number in self._consumers:
                 queue.put_nowait(_CLOSED)
-        if self._producer is not None and not self._producer.done():
-            with contextlib.suppress(asyncio.CancelledError):
+        producer_error: BaseException | None = None
+        if self._producer is not None:
+            try:
                 await self._producer
+            except asyncio.CancelledError:
+                if not self._producer.cancelled():
+                    raise
+            except BaseException as err:
+                # Retrieve even a completed producer's cleanup exception.
+                producer_error = err
         process = self._process
         if process is not None and process.returncode is None:
             process.terminate()
@@ -341,3 +348,6 @@ class SequentialCDReader:
         if process is not None and process.returncode is None:
             raise RuntimeError("CD subprocess termination was not confirmed")
         self._process = None
+        if producer_error is not None:
+            # Fail closed even if the fallback termination succeeded.
+            raise producer_error
