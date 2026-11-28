@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 
 from .drive_access import DriveAccessCoordinator
 from .reader_manager import CDReaderManager
 from .sequential_reader import SequentialCDReader, SequentialReaderError
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class CDLifecycle:
@@ -85,6 +89,14 @@ class CDLifecycle:
         finally:
             self._acquiring = None
 
+    @staticmethod
+    def _observe_idle_cleanup(task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            LOGGER.error("CD idle cleanup failed", exc_info=(type(error), error, error.__traceback__))
+
     async def _expire(self, manager: CDReaderManager) -> None:
         try:
             await asyncio.sleep(self.idle_timeout)
@@ -107,6 +119,7 @@ class CDLifecycle:
                 return
             if completed:
                 self._timer = asyncio.create_task(self._expire(manager))
+                self._timer.add_done_callback(self._observe_idle_cleanup)
             else:
                 await self._release()
 
