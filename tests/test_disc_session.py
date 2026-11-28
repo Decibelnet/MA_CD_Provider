@@ -1383,3 +1383,149 @@ class CombinedReplacementCancellationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_competing_playback_during_cancelled_replacement(self):
         await self.check_replacement(competing=True)
+
+
+class CombinedCleanupCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await CombinedTOCCancellationTests.asyncSetUp(self)
+
+    process = CombinedExtractionTests.process
+    play = CombinedExtractionTests.play
+    toc_process = CombinedTOCCancellationTests.toc_process
+
+    async def check_cleanup(self, *, fallback=False, unconfirmed=False):
+        old = self.process(b"", blocked=True)
+        good = self.process(self.pcm)
+        exited = asyncio.Event()
+        killed = asyncio.Event()
+        waiting = asyncio.Event()
+        commands = []
+        pending = iter((self.toc_process(), old, self.toc_process(), good))
+
+        def terminate():
+            old.terminated.set()
+
+        def kill():
+            killed.set()
+
+        async def wait():
+            if fallback and not killed.is_set():
+                raise TimeoutError("simulated termination timeout")
+            waiting.set()
+            await exited.wait()
+            if not unconfirmed:
+                old.returncode = -9 if fallback else -15
+            return old.returncode
+
+        old.terminate = terminate
+        old.kill = kill
+        old.wait = wait
+
+        async def spawn(*args, **kwargs):
+            commands.append(args)
+            return next(pending)
+
+        async def consume():
+            return b"".join([chunk async for chunk in self.manager.stream_track(
+                self.first.disc_id, 1,
+                expected_generation=self.first.generation)])
+
+        lifecycle = self.first.lifecycle
+        with patch.object(asyncio, "create_subprocess_exec", spawn):
+            task = asyncio.create_task(consume())
+            try:
+                await asyncio.wait_for(old.reading.wait(), 2)
+                manager = lifecycle._manager
+                reader = manager._reader
+                producer = reader._producer
+                token = lifecycle._ownership
+                self.assertIsNotNone(token)
+                task.cancel()
+                await asyncio.wait_for(waiting.wait(), 1)
+                cleanup = reader._close_task
+                self.assertIsNotNone(cleanup)
+                self.assertTrue(old.terminated.is_set())
+                self.assertEqual(killed.is_set(), fallback)
+                for _ in range(3):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+                    self.assertFalse(cleanup.done())
+                    self.assertIs(reader._close_task, cleanup)
+                    self.assertIs(reader._process, old)
+                    self.assertIs(lifecycle._ownership, token)
+                    self.assertIsNone(old.returncode)
+                    self.assertIsNone(await self.manager.coordinator.acquire_query())
+                    self.assertEqual(len(commands), 2)
+                exited.set()
+                if unconfirmed:
+                    with self.assertRaisesRegex(RuntimeError, "termination was not confirmed"):
+                        await asyncio.wait_for(task, 3)
+                    self.assertTrue(lifecycle._cleanup_failed)
+                    self.assertIs(reader._process, old)
+                    self.assertIs(manager._reader, reader)
+                    self.assertIs(lifecycle._manager, manager)
+                    self.assertIs(lifecycle._ownership, token)
+                    self.assertIsNone(await self.manager.coordinator.acquire_query())
+                    with self.assertRaisesRegex(Exception, "cleanup failed"):
+                        await asyncio.wait_for(consume(), 3)
+                    self.assertEqual(len(commands), 2)
+                    self.assertFalse(self.manager._failures)
+                    self.assertFalse(self.manager._failed_generations)
+                    # Shutdown must also fail closed. The registered fixture
+                    # cleanup is replaced below only for this simulated failure.
+                    with self.assertRaisesRegex(RuntimeError, "termination was not confirmed"):
+                        await self.manager.close()
+                    self.assertIs(lifecycle._ownership, token)
+                else:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 3)
+                    self.assertEqual(old.returncode, -9 if fallback else -15)
+                    self.assertIsNone(reader._process)
+                    self.assertIsNone(manager._reader)
+                    self.assertIsNone(lifecycle._manager)
+                    self.assertIsNone(lifecycle._ownership)
+                    self.assertFalse(lifecycle._cleanup_failed)
+                    self.assertEqual(self.manager.current.generation,
+                                     self.first.generation)
+                    available = await self.manager.coordinator.acquire_query()
+                    self.assertIsNotNone(available)
+                    self.manager.coordinator.release(available)
+                    self.assertEqual(await self.play(), self.pcm[:176400])
+                    self.assertEqual(await self.play(2), self.pcm[176400:])
+                    self.assertEqual(len(commands), 4)
+                    self.assertEqual(self.manager.current.generation,
+                                     self.first.generation)
+                    await self.manager.close()
+                    self.assertIsNone(lifecycle._ownership)
+                self.assertTrue(producer.done())
+                self.assertTrue(cleanup.done())
+                self.assertFalse(self.manager._failures)
+                self.assertFalse(self.manager._failed_generations)
+            finally:
+                exited.set()
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_repeated_cancellation_during_active_termination(self):
+        await self.check_cleanup()
+
+    async def test_repeated_cancellation_during_kill_fallback(self):
+        await self.check_cleanup(fallback=True)
+
+    async def test_repeated_cancellation_with_unconfirmed_termination(self):
+        # The fixture registers close as an async cleanup. An intentionally
+        # failed close must be observed rather than reported as a test error.
+        async def observe_close():
+            try:
+                await self.manager.close()
+            except RuntimeError as err:
+                self.assertIn("termination was not confirmed", str(err))
+
+        self._cleanups = [
+            (observe_close, args, kwargs)
+            if function == self.manager.close else (function, args, kwargs)
+            for function, args, kwargs in self._cleanups
+        ]
+        await self.check_cleanup(unconfirmed=True)
