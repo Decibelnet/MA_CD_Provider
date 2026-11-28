@@ -1529,3 +1529,197 @@ class CombinedCleanupCancellationTests(unittest.IsolatedAsyncioTestCase):
             for function, args, kwargs in self._cleanups
         ]
         await self.check_cleanup(unconfirmed=True)
+
+
+class CombinedShutdownCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await CombinedTOCCancellationTests.asyncSetUp(self)
+
+    process = CombinedExtractionTests.process
+    toc_process = CombinedTOCCancellationTests.toc_process
+
+    async def consume(self):
+        return b"".join([chunk async for chunk in self.manager.stream_track(
+            self.first.disc_id, 1,
+            expected_generation=self.first.generation)])
+
+    async def assert_closed(self):
+        self.assertIsNone(self.manager.current)
+        lifecycle = self.first.lifecycle
+        self.assertTrue(lifecycle._closed)
+        self.assertIsNone(lifecycle._manager)
+        self.assertIsNone(lifecycle._ownership)
+        self.assertIsNone(lifecycle._timer)
+        self.assertFalse(self.manager._failures)
+        self.assertFalse(self.manager._failed_generations)
+        with self.assertRaisesRegex(session.DriveError, "closed"):
+            await self.manager.refresh(force=True)
+        with self.assertRaisesRegex(session.DriveError, "closed"):
+            await self.consume()
+        await self.manager.close()
+        token = await self.manager.coordinator.acquire_query()
+        self.assertIsNotNone(token)
+        self.manager.coordinator.release(token)
+
+    async def test_shutdown_after_cancelled_media_observation(self):
+        import threading
+
+        self.manager.media = media.MediaStatus()
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def read(device):
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(5):
+                raise RuntimeError("media worker timed out")
+            return PRESENT
+
+        with patch.object(media, "_read_media", side_effect=read), patch.object(
+            asyncio, "create_subprocess_exec", new_callable=AsyncMock
+        ) as spawn:
+            playback = asyncio.create_task(self.consume())
+            closing = None
+            worker = None
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                worker = self.manager.media._pending
+                playback.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(playback, 3)
+                self.assertIsNotNone(worker)
+                self.assertFalse(worker.done())
+                closing = asyncio.create_task(self.manager.close())
+                await asyncio.sleep(0)
+                self.assertIsNone(self.manager.current)
+                # Shutdown must settle the retained physical observation,
+                # not merely detach the session and release its reservation.
+                async with asyncio.timeout(2):
+                    while not closing.done() and not self.first.lifecycle._closed:
+                        await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertFalse(closing.done())
+                release.set()
+                await asyncio.wait_for(closing, 3)
+                self.assertTrue(worker.done())
+                self.assertIsNone(self.manager.media._pending)
+                spawn.assert_not_awaited()
+                await self.assert_closed()
+            finally:
+                release.set()
+                if not playback.done():
+                    playback.cancel()
+                await asyncio.gather(playback, return_exceptions=True)
+                if worker is not None:
+                    await asyncio.gather(worker, return_exceptions=True)
+                if closing is not None:
+                    await asyncio.gather(closing, return_exceptions=True)
+
+    async def check_shutdown(self, phase):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        commands = []
+        query = self.toc_process(blocked=phase == "toc",
+                                 defer_exit=phase == "toc")
+        extraction = self.process(b"", blocked=True)
+        if phase == "replacement":
+            def terminate():
+                extraction.terminated.set()
+
+            async def wait():
+                await release.wait()
+                return extraction.returncode
+
+            extraction.terminate = terminate
+            extraction.wait = wait
+        pending = iter((query, extraction))
+
+        async def spawn(*args, **kwargs):
+            commands.append(args)
+            proc = next(pending)
+            if proc is extraction and phase == "startup":
+                entered.set()
+                await release.wait()
+            return proc
+
+        tasks = []
+        lifecycle = self.first.lifecycle
+        with patch.object(asyncio, "create_subprocess_exec", spawn):
+            try:
+                original = asyncio.create_task(self.consume())
+                tasks.append(original)
+                if phase == "toc":
+                    await asyncio.wait_for(query.entered.wait(), 2)
+                    interrupted = original
+                elif phase == "startup":
+                    await asyncio.wait_for(entered.wait(), 2)
+                    interrupted = original
+                else:
+                    await asyncio.wait_for(extraction.reading.wait(), 2)
+                    interrupted = asyncio.create_task(self.consume())
+                    tasks.append(interrupted)
+                    await asyncio.wait_for(extraction.terminated.wait(), 2)
+                token = lifecycle._ownership
+                self.assertIsNotNone(token)
+                interrupted.cancel()
+                if phase == "toc":
+                    await asyncio.wait_for(query.terminated.wait(), 1)
+                elif phase == "startup":
+                    reader = lifecycle._manager._reader
+                    async with asyncio.timeout(2):
+                        while reader._close_task is None or not reader._producer.cancelling():
+                            await asyncio.sleep(0)
+                first_close = asyncio.create_task(self.manager.close())
+                tasks.append(first_close)
+                await asyncio.sleep(0)
+                shutdown = self.manager._close_task
+                self.assertIsNotNone(shutdown)
+                self.assertIsNone(self.manager.current)
+                self.assertFalse(shutdown.done())
+                first_close.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first_close
+                second_close = asyncio.create_task(self.manager.close())
+                tasks.append(second_close)
+                await asyncio.sleep(0)
+                self.assertIs(self.manager._close_task, shutdown)
+                self.assertFalse(second_close.done())
+                self.assertIs(lifecycle._ownership, token)
+                self.assertIsNone(await self.manager.coordinator.acquire_query())
+                self.assertEqual(len(commands), 1 if phase == "toc" else 2)
+                if phase == "toc":
+                    query.returncode = -15
+                    query.ready.set()
+                elif phase == "replacement":
+                    extraction.returncode = -15
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(interrupted, 3)
+                await asyncio.wait_for(second_close, 3)
+                if phase == "replacement":
+                    with self.assertRaisesRegex(Exception, "Reader is closed"):
+                        await asyncio.wait_for(original, 3)
+                self.assertTrue(shutdown.done())
+                self.assertEqual(
+                    query.returncode if phase == "toc" else extraction.returncode,
+                    -15)
+                await self.assert_closed()
+                self.assertEqual(len(commands), 1 if phase == "toc" else 2)
+            finally:
+                query.ready.set()
+                if phase == "replacement":
+                    extraction.returncode = -15
+                release.set()
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_shutdown_during_cancelled_toc(self):
+        await self.check_shutdown("toc")
+
+    async def test_shutdown_during_cancelled_extraction_startup(self):
+        await self.check_shutdown("startup")
+
+    async def test_shutdown_during_cancelled_reader_replacement(self):
+        await self.check_shutdown("replacement")
