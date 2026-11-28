@@ -102,6 +102,8 @@ class CDDrive:
         # Drain the pipes even after termination to avoid pipe backpressure.
         await communication
         await proc.wait()
+        if proc.returncode is None:
+            raise RuntimeError("CD subprocess termination was not confirmed")
         self._finish_query_ownership(token, reservation)
 
     def _finish_query_ownership(self, token, reservation) -> None:
