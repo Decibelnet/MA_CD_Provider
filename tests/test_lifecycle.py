@@ -217,3 +217,238 @@ class OwnershipTests(LifecycleTests):
         self.assertIsNone(self.lifecycle._manager)
         self.gate.release(token)
         await self.assert_available()
+
+
+class SimulatedReader:
+    def __init__(self, device, tracks):
+        self.closed = False
+        self.pcm = asyncio.Event()
+        self.pcm.set()
+
+    async def stream_track(self, number):
+        await self.pcm.wait()
+        if self.closed:
+            raise module.SequentialReaderError("Reader is closed")
+        yield b"pcm"
+
+    async def close(self):
+        self.closed = True
+        self.pcm.set()
+
+
+class ReservationLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        manager_module = importlib.import_module("cd_lifecycle_test.reader_manager")
+        patcher = patch.object(manager_module, "SequentialCDReader", SimulatedReader)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.gate = module.DriveAccessCoordinator()
+        self.lifecycle = CDLifecycle(
+            "fake", [(1, 1), (2, 1), (3, 1)], idle_timeout=0.03,
+            coordinator=self.gate,
+        )
+        self.addAsyncCleanup(self.lifecycle.close)
+        self.calls = []
+
+    async def validate(self, new, token):
+        self.calls.append((new, token))
+        if new:
+            self.gate.validate_reservation(token)
+        else:
+            self.assertIsNone(token)
+        self.assertIsNone(await self.gate.acquire_query())
+
+    def stream(self, number=1, seek=0, validate=None):
+        return self.lifecycle.stream_track(
+            number, seek, validate=validate or self.validate
+        )
+
+    async def consume(self, number=1, validate=None):
+        return [chunk async for chunk in self.stream(number, validate=validate)]
+
+    async def available(self):
+        token = await asyncio.wait_for(self.gate.acquire_query(), 1)
+        self.assertIsNotNone(token)
+        self.gate.release(token)
+
+    async def test_first_reservation_promoted(self):
+        self.assertEqual(await self.consume(), [b"pcm"])
+        token = self.lifecycle._ownership
+        self.assertEqual(self.calls, [(True, token)])
+        with self.assertRaises(RuntimeError):
+            self.gate.validate_reservation(token)
+
+    async def test_consecutive_retains_epoch_and_token(self):
+        await self.consume()
+        epoch = self.lifecycle._epoch
+        token = self.lifecycle._ownership
+        reader = self.lifecycle._manager._reader
+        await self.consume(2)
+        self.assertEqual(self.calls, [(True, token), (False, None)])
+        self.assertEqual(self.lifecycle._epoch, epoch)
+        self.assertIs(self.lifecycle._manager._reader, reader)
+
+    async def test_replacement_closes_before_validation(self):
+        await self.consume()
+        reader = self.lifecycle._manager._reader
+        token = self.lifecycle._ownership
+
+        async def check(new, reservation):
+            self.assertTrue(reader.closed)
+            self.assertIs(reservation, token)
+            await self.validate(new, reservation)
+
+        await self.consume(3, validate=check)
+        self.assertIs(self.lifecycle._ownership, token)
+        self.assertIsNot(self.lifecycle._manager._reader, reader)
+
+    async def test_idle_expiry_reacquires_reservation(self):
+        await self.consume()
+        token = self.lifecycle._ownership
+        await asyncio.wait_for(self.lifecycle._timer, 1)
+        await self.available()
+        await self.consume()
+        self.assertIsNot(self.lifecycle._ownership, token)
+        self.assertTrue(self.calls[-1][0])
+
+    async def test_slow_validation_protects_idle_reader(self):
+        await self.consume()
+        reader = self.lifecycle._manager._reader
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow(new, token):
+            await self.validate(new, token)
+            entered.set()
+            await release.wait()
+
+        task = asyncio.create_task(self.consume(2, validate=slow))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.sleep(0.06)
+            self.assertFalse(reader.closed)
+            self.assertIsNone(self.lifecycle._timer)
+        finally:
+            release.set()
+            await asyncio.wait_for(task, 1)
+
+    async def test_concurrent_preparation_without_pcm(self):
+        manager_module = importlib.import_module("cd_lifecycle_test.reader_manager")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        pcm = asyncio.Event()
+
+        class BlockedReader(SimulatedReader):
+            def __init__(self, device, tracks):
+                super().__init__(device, tracks)
+                self.pcm = pcm
+
+        async def slow(new, token):
+            await self.validate(new, token)
+            entered.set()
+            await release.wait()
+
+        with patch.object(manager_module, "SequentialCDReader", BlockedReader):
+            first = asyncio.create_task(self.consume(1, validate=slow))
+            second = None
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                second = asyncio.create_task(self.consume(2))
+                await asyncio.sleep(0)
+                self.assertEqual(len(self.calls), 1)
+                release.set()
+                async with asyncio.timeout(1):
+                    while len(self.calls) < 2:
+                        await asyncio.sleep(0)
+                self.assertFalse(first.done())
+                self.assertFalse(second.done())
+            finally:
+                release.set()
+                pcm.set()
+                await asyncio.wait_for(asyncio.gather(
+                    first, *([second] if second is not None else [])
+                ), 1)
+
+    async def test_obsolete_consumer_cannot_release_replacement(self):
+        first = self.stream()
+        second = self.stream(3)
+        try:
+            await anext(first)
+            await anext(second)
+            token = self.lifecycle._ownership
+            reader = self.lifecycle._manager._reader
+            await first.aclose()
+            self.assertEqual(self.lifecycle._active, 1)
+            self.assertIs(self.lifecycle._ownership, token)
+            self.assertFalse(reader.closed)
+        finally:
+            await first.aclose()
+            await second.aclose()
+        await self.available()
+
+    async def test_failed_validation_releases(self):
+        async def reject(new, token):
+            await self.validate(new, token)
+            raise RuntimeError("rejected")
+
+        with self.assertRaisesRegex(RuntimeError, "rejected"):
+            await self.consume(validate=reject)
+        self.assertIsNone(self.lifecycle._manager)
+        await self.available()
+
+    async def test_cancelled_validation_releases(self):
+        entered = asyncio.Event()
+
+        async def slow(new, token):
+            await self.validate(new, token)
+            entered.set()
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(self.consume(validate=slow))
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        self.assertIsNone(self.lifecycle._manager)
+        await self.available()
+
+    async def test_cleanup_failure_blocks_playback(self):
+        stream = self.stream()
+        await anext(stream)
+        reader = self.lifecycle._manager._reader
+        original = reader.close
+
+        async def fail():
+            raise RuntimeError("cleanup failed")
+
+        reader.close = fail
+        try:
+            with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+                await stream.aclose()
+            self.assertIsNone(await self.gate.acquire_query())
+            with self.assertRaisesRegex(module.SequentialReaderError, "cleanup failed"):
+                await self.consume(2)
+        finally:
+            reader.close = original
+        await self.lifecycle.close()
+        await self.available()
+
+    async def test_shutdown_during_validation(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow(new, token):
+            await self.validate(new, token)
+            entered.set()
+            await release.wait()
+
+        task = asyncio.create_task(self.consume(validate=slow))
+        await asyncio.wait_for(entered.wait(), 1)
+        closing = asyncio.create_task(self.lifecycle.close())
+        await asyncio.sleep(0)
+        release.set()
+        with self.assertRaisesRegex(module.SequentialReaderError, "Lifecycle is closed"):
+            await asyncio.wait_for(task, 1)
+        await asyncio.wait_for(closing, 1)
+        self.assertIsNone(self.lifecycle._manager)
+        await self.available()
