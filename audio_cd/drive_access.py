@@ -49,6 +49,17 @@ class DriveAccessCoordinator:
         self._reserved = False
         self._reading = True
 
+    def reserve_reader(self, token: object) -> None:
+        """Return extraction ownership to reservation after reader cleanup.
+
+        The caller must first stop and await the extraction subprocess.
+        This transition does not release ownership or wake waiting callers.
+        """
+        if self._owner is not token or not self._reading:
+            raise RuntimeError("Invalid drive extraction token")
+        self._reading = False
+        self._reserved = True
+
     def validate_reservation(self, token: object) -> None:
         """Reject tokens that do not identify the current reservation."""
         if self._owner is not token or not self._reserved:
