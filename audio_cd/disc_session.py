@@ -326,6 +326,8 @@ class DiscSessionManager:
         """Permanently close the manager, sharing shutdown among callers."""
         self._closed = True
         if self._close_task is None:
+            if self._session is not None:
+                self._session.lifecycle.begin_close()
             self._close_task = asyncio.create_task(self._close())
             self._close_task.add_done_callback(self._observe_cleanup)
         await asyncio.shield(self._close_task)
