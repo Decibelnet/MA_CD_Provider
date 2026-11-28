@@ -111,8 +111,14 @@ class CDLifecycle:
     async def stream_track(
         self, track_number: int, seek_position: int = 0,
         *, validate: Callable[[bool, object | None], Awaitable[None]] | None = None,
+        on_prepared: Callable[[], None] | None = None,
     ) -> AsyncGenerator[bytes]:
-        """Serialize preparation, then stream without the lifecycle lock."""
+        """Serialize preparation, then stream without the lifecycle lock.
+
+        on_prepared runs synchronously after consumer registration and after
+        releasing the lifecycle lock. It must not raise or reenter the reader
+        manager, whose preparation callback is still on the stack.
+        """
         if seek_position < 0:
             raise ValueError("Seek position must not be negative")
         if not any(number == track_number for number, _ in self.track_sectors):
@@ -141,12 +147,14 @@ class CDLifecycle:
                 self._coordinator.promote_reservation(self._ownership)
                 self._reserved = False
 
-        def on_prepared() -> None:
+        def prepared() -> None:
             nonlocal locked, epoch
             epoch = self._epoch
             self._active += 1
             locked = False
             self._lock.release()
+            if on_prepared is not None:
+                on_prepared()
 
         try:
             if self._closed or self._cleanup_failed:
@@ -164,7 +172,7 @@ class CDLifecycle:
             manager = self._manager
             async with aclosing(manager.stream_track(
                 track_number, seek_position,
-                before_start=before_start, on_prepared=on_prepared,
+                before_start=before_start, on_prepared=prepared,
             )) as stream:
                 async for chunk in stream:
                     yield chunk
