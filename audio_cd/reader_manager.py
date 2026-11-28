@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 
 from .sequential_reader import SequentialCDReader, SequentialReaderError
@@ -44,9 +44,14 @@ class CDReaderManager:
             await self._release()
 
     async def stream_track(
-        self, track_number: int, seek_position: int = 0
+        self, track_number: int, seek_position: int = 0,
+        *, before_start: Callable[[bool], Awaitable[None]] | None = None,
     ) -> AsyncGenerator[bytes]:
-        """Stream a track, restarting for nonconsecutive requests or seeks."""
+        """Stream a track, restarting for nonconsecutive requests or seeks.
+
+        The optional hook runs under the manager lock after any replacement
+        cleanup. It must not acquire upstream locks or reenter this manager.
+        """
         if seek_position < 0:
             raise ValueError("Seek position must not be negative")
         try:
@@ -61,16 +66,20 @@ class CDReaderManager:
             async with self._lock:
                 if self._closed:
                     raise SequentialReaderError("Reader manager is closed")
-                if (
+                new_reader = bool(
                     self._reader is None
                     or self._last_index is None
                     or index != self._last_index + 1
                     or seek_position
-                ):
+                )
+                if new_reader:
                     # Invalidate before awaiting so a cancelled replacement
                     # cannot accidentally reuse a reader that is closing.
                     self._last_index = None
                     await self._release()
+                if before_start is not None:
+                    await before_start(new_reader)
+                if new_reader:
                     self._reader = SequentialCDReader(self.device, self.track_sectors)
                 reader = self._reader
                 self._last_index = index
