@@ -555,3 +555,162 @@ class AutomaticFailureTests(unittest.IsolatedAsyncioTestCase):
         await self.available()
         self.assertEqual(self.manager.current.generation, self.first.generation)
         self.assertEqual(self.manager._failed_generations, set())
+
+
+class FailureConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await AutomaticFailureTests.asyncSetUp(self)
+
+    stream = PlaybackTests.stream
+    play = PlaybackTests.play
+    available = PlaybackTests.available
+    start = AutomaticFailureTests.start
+    report = AutomaticFailureTests.report
+
+    async def cancel_pending_handler(self):
+        reader = await self.start()
+        async with self.manager._lock:
+            handler = self.report(reader)
+            await asyncio.sleep(0)
+            handler.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(handler, 2)
+        self.assertIsNone(self.manager.current)
+        self.assertIn(self.first.generation, self.manager._failed_generations)
+        self.assertNotIn(self.first.generation, self.manager._failures)
+        return reader
+
+    async def test_cancelled_handler_failure_consumed_by_refresh(self):
+        reader = await self.cancel_pending_handler()
+        second = await asyncio.wait_for(self.manager.refresh(), 2)
+        self.assertTrue(reader.closed)
+        self.assertGreater(second.generation, self.first.generation)
+        await self.available()
+
+    async def test_cancelled_handler_failure_consumed_by_playback(self):
+        reader = await self.cancel_pending_handler()
+        with self.assertRaises(session.DriveError):
+            await asyncio.wait_for(self.play(expected_generation=self.first.generation), 2)
+        self.assertTrue(reader.closed)
+        self.assertIsNone(self.manager.current)
+        await self.available()
+
+    async def delayed_cleanup(self):
+        reader = await self.start()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = reader.close
+
+        async def close():
+            entered.set()
+            await release.wait()
+            await original()
+
+        reader.close = close
+        handler = self.report(reader)
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+        except BaseException:
+            release.set()
+            await asyncio.gather(handler, return_exceptions=True)
+            raise
+        return reader, handler, release
+
+    async def test_cancelled_handler_cleanup_blocks_concurrent_refresh(self):
+        reader, handler, release = await self.delayed_cleanup()
+        requests = []
+        try:
+            handler.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(handler, 2)
+            self.assertIsNotNone(self.manager._cleanup)
+            self.assertFalse(self.manager._cleanup.done())
+            requests = [asyncio.create_task(self.manager.refresh()) for _ in range(2)]
+            await asyncio.sleep(0)
+            self.assertTrue(all(not task.done() for task in requests))
+            self.assertFalse(reader.closed)
+            self.assertIsNone(await self.manager.coordinator.acquire_query())
+            self.assertEqual(len(self.tokens), 2)
+        finally:
+            release.set()
+            if requests:
+                results = await asyncio.wait_for(asyncio.gather(*requests), 2)
+        self.assertIs(results[0], results[1])
+        self.assertGreater(results[0].generation, self.first.generation)
+        self.assertTrue(reader.closed)
+        await self.available()
+
+    async def test_shutdown_waits_for_failure_cleanup_despite_caller_cancellation(self):
+        reader, handler, release = await self.delayed_cleanup()
+        closing = asyncio.create_task(self.manager.close())
+        try:
+            await asyncio.sleep(0)
+            self.assertTrue(self.manager._closed)
+            self.assertFalse(closing.done())
+            closing.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(closing, 2)
+            self.assertFalse(self.manager._close_task.done())
+            self.assertFalse(handler.done())
+            self.assertIsNone(self.manager.current)
+            self.assertIsNone(await self.manager.coordinator.acquire_query())
+        finally:
+            release.set()
+            await asyncio.wait_for(self.manager.close(), 2)
+        self.assertTrue(handler.done())
+        self.assertTrue(reader.closed)
+        self.assertEqual(self.manager._failures, {})
+        await self.available()
+
+    async def test_refresh_cannot_return_session_after_shutdown_starts(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def query():
+            entered.set()
+            await release.wait()
+            return None
+
+        self.manager.drive.query.side_effect = query
+        refreshing = asyncio.create_task(self.manager.refresh(force=True))
+        closing = None
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            closing = asyncio.create_task(self.manager.close())
+            await asyncio.sleep(0)
+            self.assertIsNone(self.manager.current)
+            self.assertFalse(closing.done())
+        finally:
+            release.set()
+            results = await asyncio.wait_for(asyncio.gather(
+                refreshing, *([closing] if closing is not None else []),
+                return_exceptions=True), 2)
+        self.assertIsInstance(results[0], session.DriveError)
+        self.assertIn("closed", str(results[0]))
+        self.assertIsNone(results[1])
+        self.assertIsNone(self.manager.current)
+
+    async def test_active_playback_cannot_yield_pcm_after_shutdown_starts(self):
+        self.pcm.clear()
+        playing = asyncio.create_task(self.play())
+        closing = None
+        try:
+            async with asyncio.timeout(2):
+                while not self.first.lifecycle._active:
+                    await asyncio.sleep(0)
+            # Hold the session lock so shutdown is marked before reader cleanup.
+            async with self.manager._lock:
+                closing = asyncio.create_task(self.manager.close())
+                await asyncio.sleep(0)
+                self.assertTrue(self.manager._closed)
+                self.pcm.set()
+                with self.assertRaisesRegex(session.DriveError, "closed"):
+                    await asyncio.wait_for(playing, 2)
+        finally:
+            self.pcm.set()
+            await asyncio.wait_for(asyncio.gather(
+                playing, *([closing] if closing is not None else []),
+                return_exceptions=True), 2)
+        self.assertIsNone(self.manager.current)
+        self.assertTrue(self.readers[0].closed)
+        await self.available()
