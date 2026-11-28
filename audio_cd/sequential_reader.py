@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncGenerator, Iterable, Iterator, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
 LOGGER = logging.getLogger(__name__)
@@ -126,6 +126,7 @@ class SequentialCDReader:
         *,
         buffer_bytes: int = DEFAULT_TRACK_BUFFER_BYTES,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
+        on_failure: Callable[[BaseException], None] | None = None,
     ) -> None:
         if not track_sectors:
             raise ValueError("At least one audio track is required")
@@ -134,6 +135,8 @@ class SequentialCDReader:
         self.device = device
         self.track_sectors = tuple(track_sectors)
         self.chunk_size = chunk_size
+        # Notification must be synchronous and must not await reader cleanup.
+        self._on_failure = on_failure
         queue_chunks = max(1, buffer_bytes // chunk_size)
         self._queues: dict[int, asyncio.Queue[bytes | _EndOfTrack | _ReadFailure | _ReaderClosed]] = {
             number: asyncio.Queue(maxsize=queue_chunks)
@@ -277,6 +280,13 @@ class SequentialCDReader:
             raise
         except BaseException as err:
             LOGGER.exception("Sequential CD read failed")
+            if not self._closed and self._on_failure is not None:
+                try:
+                    self._on_failure(err)
+                except Exception:
+                    # A notification failure must not prevent consumer wakeup
+                    # or subprocess cleanup.
+                    LOGGER.exception("CD extraction failure notification failed")
             for number, _ in selected_tracks:
                 queue = self._queues[number]
                 while not queue.empty():
