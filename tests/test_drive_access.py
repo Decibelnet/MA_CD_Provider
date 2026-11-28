@@ -208,3 +208,73 @@ class DriveAccessTests(unittest.IsolatedAsyncioTestCase):
         query = await asyncio.wait_for(self.gate.acquire_query(), 1)
         self.assertIsNotNone(query)
         self.gate.release(query)
+
+    async def test_reader_reservation_round_trip(self):
+        token = await self.gate.acquire_reader()
+        self.gate.reserve_reader(token)
+        self.gate.validate_reservation(token)
+        self.assertIsNone(await self.gate.acquire_query())
+        self.gate.begin_reservation_query(token)
+        self.gate.finish_reservation_query(token)
+        self.gate.promote_reservation(token)
+        self.assertIsNone(await self.gate.acquire_query())
+        self.gate.release(token)
+        query = await self.gate.acquire_query()
+        self.assertIsNotNone(query)
+        self.gate.release(query)
+
+    async def test_reader_reservation_rejects_invalid_transitions(self):
+        token = await self.gate.acquire_reader()
+        with self.assertRaises(RuntimeError):
+            self.gate.reserve_reader(object())
+        self.gate.reserve_reader(token)
+        with self.assertRaises(RuntimeError):
+            self.gate.reserve_reader(token)
+        self.gate.release(token)
+        query = await self.gate.acquire_query()
+        with self.assertRaises(RuntimeError):
+            self.gate.reserve_reader(query)
+        with self.assertRaises(RuntimeError):
+            self.gate.reserve_reader(token)
+        self.gate.release(query)
+        with self.assertRaises(RuntimeError):
+            self.gate.reserve_reader(token)
+
+    async def test_reader_reservation_keeps_waiters_blocked(self):
+        token = await self.gate.acquire_reader()
+        tasks = [
+            asyncio.create_task(self.gate.acquire_reader()),
+            asyncio.create_task(self.gate.acquire_reservation()),
+        ]
+        try:
+            await asyncio.sleep(0)
+            self.assertTrue(all(not task.done() for task in tasks))
+            self.gate.reserve_reader(token)
+            await asyncio.sleep(0)
+            self.assertTrue(all(not task.done() for task in tasks))
+            self.assertIsNone(await self.gate.acquire_query())
+            self.gate.promote_reservation(token)
+            await asyncio.sleep(0)
+            self.assertTrue(all(not task.done() for task in tasks))
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.gate.release(token)
+        await self.check_waiter(
+            await self.gate.acquire_reader(), self.gate.acquire_reservation
+        )
+
+    async def test_reader_reservation_query_guard(self):
+        token = await self.gate.acquire_reader()
+        self.gate.reserve_reader(token)
+        self.gate.begin_reservation_query(token)
+        with self.assertRaises(RuntimeError):
+            self.gate.release(token)
+        with self.assertRaises(RuntimeError):
+            self.gate.promote_reservation(token)
+        with self.assertRaises(RuntimeError):
+            self.gate.reserve_reader(token)
+        self.gate.finish_reservation_query(token)
+        self.gate.promote_reservation(token)
+        self.gate.release(token)
