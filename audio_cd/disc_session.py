@@ -57,6 +57,8 @@ class DiscSessionManager:
     @property
     def current(self) -> DiscSession | None:
         """Last validated session, not a fresh physical observation."""
+        if self._closed:
+            return None
         if self._session is not None and self._session.generation in self._failed_generations:
             return None
         return self._session
@@ -164,6 +166,7 @@ class DiscSessionManager:
             if old is not None and old.generation in self._failed_generations:
                 await self._consume_failure()
                 raise DriveError("CD extraction failed during refresh")
+            self._require_generation(expected_generation)
             if output is None:
                 if old is not None and not require_toc:
                     return old
@@ -278,6 +281,8 @@ class DiscSessionManager:
                 track_number, seek_position, validate=validate, on_prepared=prepared,
             )) as stream:
                 async for chunk in stream:
+                    if self._closed:
+                        raise DriveError("Disc session manager is closed")
                     yield chunk
         finally:
             if locked:
@@ -289,6 +294,8 @@ class DiscSessionManager:
                     self._lock.release()
 
     def _require_generation(self, generation: int | None) -> None:
+        if self._closed:
+            raise DriveError("Disc session manager is closed")
         if generation is not None and (
             self._session is None or self._session.generation != generation
             or generation in self._failed_generations
