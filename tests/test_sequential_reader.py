@@ -258,5 +258,107 @@ class SequentialCDReaderTests(unittest.IsolatedAsyncioTestCase):
             await stream.aclose()
 
 
+
+class FailureNotificationTests(unittest.IsolatedAsyncioTestCase):
+    async def _run_case(self, process=None, startup_error=None):
+        failures = []
+        reader = SequentialCDReader("/dev/test", [(1, 1)], on_failure=failures.append)
+
+        async def startup(*args, **kwargs):
+            if startup_error is not None:
+                raise startup_error
+            return process
+
+        async def consume():
+            return b"".join([chunk async for chunk in reader.stream_track(1)])
+
+        try:
+            with patch.object(asyncio, "create_subprocess_exec", startup):
+                consumer = asyncio.create_task(consume())
+                result = (await asyncio.wait_for(
+                    asyncio.gather(consumer, return_exceptions=True), 2
+                ))[0]
+                await asyncio.wait_for(asyncio.shield(reader._producer), 2)
+            return failures, result
+        finally:
+            await asyncio.wait_for(reader.close(), 2)
+
+    async def test_startup_failure_notified_once(self):
+        error = OSError("startup failed")
+        failures, result = await self._run_case(startup_error=error)
+        self.assertEqual(failures, [error])
+        self.assertIsInstance(result, SequentialReaderError)
+
+    async def test_short_pcm_notified_once(self):
+        failures, _ = await self._run_case(_FakeProcess(b"x", 1024))
+        self.assertEqual(len(failures), 1)
+        self.assertRegex(str(failures[0]), "ended before")
+
+    async def test_excess_pcm_notified_once(self):
+        failures, _ = await self._run_case(
+            _FakeProcess(b"x" * (PCM_BYTES_PER_SECTOR + 1), 4096)
+        )
+        self.assertEqual(len(failures), 1)
+        self.assertRegex(str(failures[0]), "beyond")
+
+    async def test_nonzero_exit_notified_once(self):
+        class FailedProcess(_FakeProcess):
+            async def wait(self):
+                self.returncode = 1
+                return 1
+
+        failures, _ = await self._run_case(
+            FailedProcess(b"x" * PCM_BYTES_PER_SECTOR, 1024)
+        )
+        self.assertEqual(len(failures), 1)
+        self.assertRegex(str(failures[0]), "status 1")
+
+    async def test_unexpected_read_exception_notified_once(self):
+        error = OSError("read failed")
+
+        class FailedStdout:
+            async def read(self, requested):
+                raise error
+
+        process = _FakeProcess(b"", 1024)
+        process.stdout = FailedStdout()
+        failures, result = await self._run_case(process)
+        self.assertEqual(failures, [error])
+        self.assertIsInstance(result, SequentialReaderError)
+
+    async def test_normal_completion_not_notified(self):
+        pcm = b"x" * PCM_BYTES_PER_SECTOR
+        failures, result = await self._run_case(_FakeProcess(pcm, 1024))
+        self.assertEqual(result, pcm)
+        self.assertEqual(failures, [])
+
+    async def test_intentional_close_not_notified(self):
+        reading = asyncio.Event()
+        failures = []
+
+        class BlockingStdout:
+            async def read(self, requested):
+                reading.set()
+                await asyncio.Future()
+
+        process = _FakeProcess(b"", 1024)
+        process.stdout = BlockingStdout()
+        reader = SequentialCDReader("/dev/test", [(1, 1)], on_failure=failures.append)
+        stream = reader.stream_track(1)
+        with patch.object(asyncio, "create_subprocess_exec", return_value=process):
+            consumer = asyncio.create_task(anext(stream))
+            try:
+                await asyncio.wait_for(reading.wait(), 2)
+                await asyncio.wait_for(reader.close(), 2)
+                with self.assertRaisesRegex(SequentialReaderError, "Reader is closed"):
+                    await asyncio.wait_for(consumer, 2)
+                self.assertEqual(failures, [])
+                self.assertTrue(reader._producer.cancelled())
+            finally:
+                await reader.close()
+                await asyncio.gather(consumer, return_exceptions=True)
+                await stream.aclose()
+
+
 if __name__ == "__main__":
     unittest.main()
