@@ -17,8 +17,15 @@ CDLifecycle = module.CDLifecycle
 class FakeManager:
     def __init__(self, device, tracks):
         self.closed = False
+        self.last = None
 
-    async def stream_track(self, number, seek_position=0):
+    async def stream_track(self, number, seek_position=0, *, before_start=None, on_prepared=None):
+        new_reader = self.last is None or number != self.last + 1 or bool(seek_position)
+        if before_start is not None:
+            await before_start(new_reader)
+        self.last = number
+        if on_prepared is not None:
+            on_prepared()
         yield b"pcm"
 
     async def close(self):
