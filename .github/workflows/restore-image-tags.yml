@@ -1,4 +1,4 @@
-name: Verify registry tags for recovery R.4
+name: Restore latest only for recovery R.4
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
 
 permissions:
   contents: read
-  packages: read
+  packages: write
 
 jobs:
   verify:
@@ -75,4 +75,34 @@ jobs:
             fi
 
             echo "PASS: $tag matches expected current digest"
+          done
+
+      - name: Restore latest only
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$ORIGINAL_DIGEST"
+
+      - name: Verify restored registry tags
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for tag in 2.10.13 latest v2.10.13-cd-sequential-test1; do
+            expected="$CANDIDATE_DIGEST"
+            if [[ "$tag" == 2.10.13 || "$tag" == latest ]]; then
+              expected="$ORIGINAL_DIGEST"
+            fi
+            output=$(docker buildx imagetools inspect "$IMAGE:$tag")
+            printf '%s\n' "$output"
+
+            digest=$(printf '%s\n' "$output" |
+              awk '$1 == "Digest:" {print $2; exit}')
+
+            if [[ "$digest" != "$expected" ]]; then
+              echo "::error::Unexpected digest for $tag: $digest"
+              exit 1
+            fi
+
+            echo "PASS: $tag matches expected restored digest"
           done
