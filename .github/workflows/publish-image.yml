@@ -4,6 +4,11 @@ on:
   push:
     branches:
       - main
+    paths:
+      - Dockerfile
+      - audio_cd/**
+      - .dockerignore
+      - Dockerfile.dockerignore
     tags:
       - "v*"
 

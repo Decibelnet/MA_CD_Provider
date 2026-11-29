@@ -9,6 +9,14 @@ import yaml
 
 root = Path.cwd()
 workflow = yaml.safe_load((root / ".github/workflows/publish-image.yml").read_text())
+# PyYAML safe_load treats YAML 1.1 "on" as boolean True.
+trigger = workflow.get("on", workflow.get(True))
+assert set(trigger) == {"push"}
+push = trigger["push"]
+assert push["branches"] == ["main"]
+assert push["tags"] == ["v*"]
+assert set(push["paths"]) == {"Dockerfile", "audio_cd/**", ".dockerignore", "Dockerfile.dockerignore"}
+print("PASS: publication trigger configuration", flush=True)
 steps = workflow["jobs"]["build"]["steps"]
 meta = next(s for s in steps if s.get("id") == "meta")
 gate = next(s for s in steps if s.get("id") == "validated")
