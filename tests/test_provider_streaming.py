@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from provider_fixtures import MediaType, load_provider
-from test_disc_session import CombinedExtractionTests
+import test_disc_session
 
 
 TOC = ("  1. 150 [00:02.00] 0 [00:00.00]\n"
@@ -19,7 +19,7 @@ PCM = b"a" * SECOND + b"b" * SECOND + b"c" * SECOND
 
 
 class ProviderStreamingTests(unittest.IsolatedAsyncioTestCase):
-    process = CombinedExtractionTests.process
+    process = test_disc_session.CombinedExtractionTests.process
 
     async def asyncSetUp(self):
         self.module = self.enterContext(load_provider())
