@@ -1,4 +1,4 @@
-name: Verify original image for recovery
+name: Verify registry tags for recovery R.4
 
 on:
   push:
@@ -16,7 +16,7 @@ jobs:
     env:
       IMAGE: ghcr.io/decibelnet/music-assistant-cd
       ORIGINAL_DIGEST: sha256:7732e60f70427430189444ce8ef3dd873eb0e383b04f260052107dbe05322ad2
-      EXPECTED_CURRENT_DIGEST: sha256:7732e60f70427430189444ce8ef3dd873eb0e383b04f260052107dbe05322ad2
+      CANDIDATE_DIGEST: sha256:c3f5fe3fa38ac4bb13f3f5b756dd1985a0c0de59266e2bdacbdac17b339c0379
 
     steps:
       - name: Set up Docker Buildx
@@ -58,14 +58,18 @@ jobs:
         run: |
           set -euo pipefail
 
-          for tag in 2.10.13 latest; do
+          for tag in 2.10.13 latest v2.10.13-cd-sequential-test1; do
+            expected="$CANDIDATE_DIGEST"
+            if [[ "$tag" == 2.10.13 ]]; then
+              expected="$ORIGINAL_DIGEST"
+            fi
             output=$(docker buildx imagetools inspect "$IMAGE:$tag")
             printf '%s\n' "$output"
 
             digest=$(printf '%s\n' "$output" |
               awk '$1 == "Digest:" {print $2; exit}')
 
-            if [[ "$digest" != "$EXPECTED_CURRENT_DIGEST" ]]; then
+            if [[ "$digest" != "$expected" ]]; then
               echo "::error::Unexpected digest for $tag: $digest"
               exit 1
             fi
