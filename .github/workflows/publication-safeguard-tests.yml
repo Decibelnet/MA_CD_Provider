@@ -1,0 +1,27 @@
+name: Publication safeguard tests
+on:
+  push:
+    branches:
+      - fix/publication-tag-safeguards
+permissions:
+  contents: read
+  packages: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -p test_publication_tags.py -v
+      - uses: actions/checkout@v4
+        with:
+          repository: docker/metadata-action
+          ref: v5
+          path: metadata-action
+          persist-credentials: false
+      - run: python3 -m pip install PyYAML
+      - name: Verify actual metadata output and validation gate
+        env:
+          METADATA_TOKEN: ${{ github.token }}
+        run: python3 scripts/test_publication_integration.py
