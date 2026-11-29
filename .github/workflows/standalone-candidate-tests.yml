@@ -1,0 +1,50 @@
+name: Standalone CD candidate tests
+
+on:
+  push:
+    branches:
+      - test/standalone-cd-candidate
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Exact candidate Python unit tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out exact candidate revision
+        uses: actions/checkout@v4
+        with:
+          ref: be174ddcb739709ae810c830999f21a724c9b194
+          persist-credentials: false
+
+      - name: Verify candidate revision
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          expected="be174ddcb739709ae810c830999f21a724c9b194"
+          actual=$(git rev-parse HEAD)
+
+          echo "Expected revision: $expected"
+          echo "Actual revision:   $actual"
+
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Candidate revision mismatch"
+            exit 1
+          fi
+
+          echo "PASS: Exact candidate revision verified"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Python syntax
+        run: python -m compileall -q audio_cd tests
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
