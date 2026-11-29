@@ -1,4 +1,4 @@
-name: Verify original image for recovery
+name: Restore original image tags
 
 on:
   push:
@@ -7,10 +7,10 @@ on:
 
 permissions:
   contents: read
-  packages: read
+  packages: write
 
 jobs:
-  verify:
+  restore:
     runs-on: ubuntu-latest
 
     env:
@@ -28,9 +28,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Verify Buildx availability
-        run: docker buildx version
 
       - name: Verify original image index
         shell: bash
@@ -53,7 +50,7 @@ jobs:
               and .platform.architecture == "arm64")
           ' original.json
 
-      - name: Verify current registry tags
+      - name: Verify preconditions
         shell: bash
         run: |
           set -euo pipefail
@@ -70,5 +67,55 @@ jobs:
               exit 1
             fi
 
-            echo "PASS: $tag matches expected current digest"
+            echo "PASS: Preconditions satisfied for $tag"
           done
+
+      - name: Restore original registry tags
+        id: restore
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker buildx imagetools create \
+            --tag "$IMAGE:2.10.13" \
+            --tag "$IMAGE:latest" \
+            "$IMAGE@$ORIGINAL_DIGEST"
+
+      - name: Verify restoration results
+        if: ${{ always() && (steps.restore.outcome == 'success' || steps.restore.outcome == 'failure') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          failed=0
+          restored=0
+
+          for tag in 2.10.13 latest; do
+            if ! output=$(docker buildx imagetools inspect "$IMAGE:$tag"); then
+              echo "::error::Unable to inspect $tag"
+              failed=1
+              continue
+            fi
+
+            printf '%s\n' "$output"
+
+            digest=$(printf '%s\n' "$output" |
+              awk '$1 == "Digest:" {print $2; exit}')
+
+            if [[ "$digest" == "$ORIGINAL_DIGEST" ]]; then
+              echo "PASS: $tag restored to original digest"
+              restored=$((restored + 1))
+            else
+              echo "::error::$tag has unexpected digest: $digest"
+              failed=1
+            fi
+          done
+
+          echo "Restored tags: $restored of 2"
+
+          if [[ "$failed" -ne 0 ]]; then
+            echo "::error::Recovery incomplete"
+            exit 1
+          fi
+
+          echo "PASS: Both original registry tags restored"
