@@ -1,7 +1,8 @@
 """Public compatibility baseline for the actual Audio CD provider."""
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
+from importlib import import_module
 
 from provider_fixtures import (
     AudioFormat, ContentType, EXPECTED_DISC_ID, MediaType, ProviderFeature,
@@ -15,10 +16,16 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.mass = object()
         self.manifest = SimpleNamespace(domain="audio_cd")
         self.config = SimpleNamespace(instance_id="audio_cd_test")
-        self.drive_class = self.enterContext(patch.object(self.module, "CDDrive"))
-        self.drive = self.drive_class.return_value
-        self.drive.query = AsyncMock(return_value=TOC)
         self.provider = await self.setup_provider()
+        self.manager = self.provider._session_manager
+        self.drive = self.manager.drive
+        self.drive.query = AsyncMock(return_value=TOC)
+        media = import_module(self.module.__name__ + ".media_status")
+        self.manager.media.check = AsyncMock(return_value=SimpleNamespace(
+            status=media.DriveStatus.DISC_PRESENT, error=None,
+            changed=False, retained=False,
+        ))
+        self.addAsyncCleanup(self.provider.unload)
         self.track_id = f"{EXPECTED_DISC_ID}:10"
 
     async def setup_provider(self):
@@ -43,22 +50,26 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.provider.is_streaming_provider)
 
     async def test_default_drive(self):
-        self.drive_class.assert_called_once_with("/dev/sr0")
+        self.assertEqual(self.manager.device, "/dev/sr0")
+        self.assertEqual(self.manager.cache_seconds, 5.0)
+        self.assertEqual(self.manager.idle_timeout, 90.0)
 
     async def test_setup_inserted_disc(self):
-        # Legacy eager recognition: intentionally changes during integration.
-        self.drive.query.assert_awaited_once()
+        self.drive.query.assert_not_awaited()
+        self.manager.media.check.assert_not_awaited()
+        self.assertIsNone(self.provider._ownership_token)
         album = await self.provider.get_album(EXPECTED_DISC_ID)
         self.assertEqual(album.item_id, EXPECTED_DISC_ID)
 
     async def test_setup_empty_drive(self):
         self.drive.query.side_effect = self.module.DriveError("No disc")
-        provider = await self.setup_provider()
+        provider = self.provider
         self.assertEqual(await provider.browse(""), [])
 
     async def test_later_insertion(self):
         self.drive.query.side_effect = self.module.DriveError("No disc")
-        provider = await self.setup_provider()
+        provider = self.provider
+        self.assertEqual(await provider.browse(""), [])
         self.drive.query.side_effect = None
         albums = await provider.browse("")
         self.assertEqual([a.item_id for a in albums], [EXPECTED_DISC_ID])
@@ -176,12 +187,14 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_pcm_forwarding(self):
         chunks = [b"abcd", b"efgh", b"ijkl"]
 
-        async def stream(number):
+        async def stream(disc_id, number, seek_position=0, *, expected_generation=None):
             self.assertEqual(number, 10)
+            self.assertEqual(disc_id, EXPECTED_DISC_ID)
+            self.assertEqual(expected_generation, 1)
             for chunk in chunks:
                 yield chunk
 
-        self.drive.stream_track.side_effect = stream
+        self.manager.stream_track = stream
         details = await self.details()
         result = [chunk async for chunk in self.provider.get_audio_stream(details)]
         self.assertEqual(result, chunks)
@@ -189,12 +202,14 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_seek_offset(self):
         chunks = [b"a" * 100000, b"b" * 100000, b"c" * 4]
 
-        async def stream(number):
+        async def stream(disc_id, number, seek_position=0, *, expected_generation=None):
             self.assertEqual(number, 10)
-            for chunk in chunks:
-                yield chunk
+            self.assertEqual(disc_id, EXPECTED_DISC_ID)
+            self.assertEqual(expected_generation, 1)
+            self.assertEqual(seek_position, 1)
+            yield b"".join(chunks)[176400:]
 
-        self.drive.stream_track.side_effect = stream
+        self.manager.stream_track = stream
         details = await self.details()
         result = b"".join([chunk async for chunk in
                            self.provider.get_audio_stream(details, seek_position=1)])
