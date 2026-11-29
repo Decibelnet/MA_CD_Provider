@@ -22,11 +22,14 @@ class FakeReader:
         self.instances.append(self)
         self.closed = False
         self.fail = False
+        self.tracks = dict(tracks)
+        self.requests = []
 
-    async def stream_track(self, number):
+    async def stream_track(self, number, *, offset_sectors=0):
         if self.fail:
             raise module.SequentialReaderError("read failed")
-        yield bytes([number]) * 176404
+        self.requests.append((number, offset_sectors))
+        yield bytes([number]) * ((self.tracks[number] - offset_sectors) * 2352)
 
     async def close(self):
         await asyncio.sleep(0)
@@ -57,10 +60,14 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(FakeReader.instances), 4)
         self.assertTrue(all(r.closed for r in FakeReader.instances[:-1]))
 
-    async def test_seek_restarts_and_skips_pcm(self):
+    async def test_seek_restarts_at_offset(self):
         await self.read(1)
-        self.assertEqual(await self.read(2, 1), bytes([2]) * 4)
+        self.assertEqual(await self.read(2, 1), bytes([2]) * 58800)
         self.assertEqual(len(FakeReader.instances), 2)
+        self.assertTrue(FakeReader.instances[0].closed)
+        self.assertEqual(FakeReader.instances[1].requests, [(2, 75)])
+        self.assertEqual(await self.read(3), bytes([3]) * 235200)
+        self.assertEqual(FakeReader.instances[1].requests, [(2, 75), (3, 0)])
 
     async def test_failure_invalidates(self):
         await self.read(1)
@@ -73,8 +80,8 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_concurrent_consecutive_requests(self):
         first, second = await asyncio.gather(self.read(1), self.read(2))
-        self.assertEqual(first, bytes([1]) * 176404)
-        self.assertEqual(second, bytes([2]) * 176404)
+        self.assertEqual(first, bytes([1]) * 235200)
+        self.assertEqual(second, bytes([2]) * 235200)
         self.assertEqual(len(FakeReader.instances), 1)
 
     async def test_close_prevents_new_requests(self):

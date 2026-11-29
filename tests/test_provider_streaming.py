@@ -74,9 +74,76 @@ class ProviderStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.manager.coordinator._owner)
 
     async def test_seek_once(self):
-        self.install(self.process(PCM))
+        self.install(self.process(PCM[SECOND:]))
         self.assertEqual(await self.play(seek=1), PCM[SECOND:2 * SECOND])
         self.assertEqual(await self.play(2), PCM[2 * SECOND:])
+        self.assertEqual(len(self.commands), 1)
+        self.assertIn("1[0:01.00]-2", self.commands[0])
+
+    async def test_concurrent_preparation_after_seek(self):
+        self.install(self.process(PCM[SECOND:]))
+        first, second = await asyncio.gather(
+            self.play(1, seek=1),
+            self.play(2),
+        )
+        self.assertEqual(first, PCM[SECOND:2 * SECOND])
+        self.assertEqual(second, PCM[2 * SECOND:])
+        self.assertEqual(len(self.commands), 1)
+        self.assertIn("1[0:01.00]-2", self.commands[0])
+
+    async def test_repeated_nonzero_seeks(self):
+        first = self.process(PCM[SECOND:])
+        second = self.process(PCM[SECOND:])
+        self.install(first, second)
+
+        expected = PCM[SECOND:2 * SECOND]
+        self.assertEqual(await self.play(1, seek=1), expected)
+
+        lifecycle = self.manager.current.lifecycle
+        manager = lifecycle._manager
+        reader = manager._reader
+        token = lifecycle._ownership
+
+        self.assertEqual(await self.play(1, seek=1), expected)
+        self.assertIs(lifecycle._manager, manager)
+        self.assertIsNot(manager._reader, reader)
+        self.assertTrue(reader._closed)
+        self.assertIsNotNone(first.returncode)
+        self.assertIs(lifecycle._ownership, token)
+
+        self.assertEqual(await self.play(2), PCM[2 * SECOND:])
+        self.assertEqual(len(self.commands), 2)
+        for command in self.commands:
+            self.assertIn("1[0:01.00]-2", command)
+
+    async def test_end_seek_idle_ownership_release(self):
+        self.install(self.process(PCM))
+        details = await self.details()
+        lifecycle = self.manager.current.lifecycle
+        lifecycle.idle_timeout = 0.05
+
+        self.assertEqual(await self.play(seek=2, details=details), b"")
+        self.assertEqual(self.commands, [])
+        self.assertIsNotNone(lifecycle._ownership)
+        self.assertIsNone(lifecycle._manager._reader)
+
+        async def wait_for_release():
+            while lifecycle._ownership is not None:
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(wait_for_release(), 2)
+        self.assertIsNone(lifecycle._manager)
+        self.assertIsNone(self.manager.coordinator._owner)
+
+        self.assertEqual(await self.play(), PCM[:2 * SECOND])
+        self.assertEqual(len(self.commands), 1)
+
+    async def test_seek_at_or_beyond_end(self):
+        self.install(self.process(PCM))
+        self.assertEqual(await self.play(seek=2), b"")
+        self.assertEqual(await self.play(seek=3), b"")
+        self.assertEqual(self.commands, [])
+        self.assertEqual(await self.play(), PCM[:2 * SECOND])
         self.assertEqual(len(self.commands), 1)
 
     async def test_negative_seek_normalized(self):

@@ -181,14 +181,15 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         class Reader:
             def __init__(self, device, tracks, *, on_failure=None):
                 self.on_failure = on_failure
+                self.tracks = dict(tracks)
                 self.closed = False
                 owner.readers.append(self)
 
-            async def stream_track(self, number):
+            async def stream_track(self, number, *, offset_sectors=0):
                 await owner.pcm.wait()
                 if self.closed:
                     raise RuntimeError("reader closed")
-                yield b"x" * 176401
+                yield b"x" * ((self.tracks[number] - offset_sectors) * 2352)
 
             async def close(self):
                 self.closed = True
@@ -221,7 +222,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.manager.coordinator.release(token)
 
     async def test_first_playback(self):
-        self.assertEqual(len(await self.play()), 176401)
+        self.assertEqual(len(await self.play()), 10593408)
         self.assertEqual(len(self.tokens), 2)
         self.assertIs(self.tokens[-1], self.first.lifecycle._ownership)
         self.assertEqual(self.manager.current.generation, self.first.generation)
@@ -236,7 +237,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         await self.play(first)
         token = self.tokens[-1]
         result = await self.play(second, seek)
-        self.assertEqual(len(result), 176401 - seek * 176400)
+        self.assertEqual(len(result), 10593408 - seek * 176400)
         self.assertEqual(len(self.readers), 2)
         self.assertTrue(self.readers[0].closed)
         self.assertEqual(len(self.tokens), 3)
@@ -944,7 +945,7 @@ class CombinedMediaCancellationTests(unittest.IsolatedAsyncioTestCase):
             else:
                 result = await asyncio.wait_for(self.play(
                     expected_generation=self.first.generation), 5)
-                self.assertEqual(len(result), 176401)
+                self.assertEqual(len(result), 10593408)
                 self.assertEqual(self.manager.current.generation,
                                  self.first.generation)
                 self.assertIs(self.manager.current.lifecycle, self.first.lifecycle)
@@ -1376,6 +1377,20 @@ class CombinedReplacementCancellationTests(unittest.IsolatedAsyncioTestCase):
         await self.check_replacement()
 
     async def test_cancelled_seek_replacement(self):
+        await self.check_replacement(target=2, seek=1)
+
+    async def test_cancelled_in_track_seek_replacement(self):
+        self.toc = self.toc.replace(
+            "2. 75 [00:01.00]",
+            "2. 150 [00:02.00]",
+        )
+        self.pcm += b"b" * 176400
+        self.manager.drive.query = AsyncMock(return_value=self.toc)
+        self.first = await self.manager.refresh(force=True)
+        self.manager.drive.query = session.CDDrive.query.__get__(
+            self.manager.drive
+        )
+        self.assertEqual(self.first.track_sectors, ((1, 75), (2, 150)))
         await self.check_replacement(target=2, seek=1)
 
     async def test_cancelled_backward_skip_replacement(self):

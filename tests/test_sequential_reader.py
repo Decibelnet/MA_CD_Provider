@@ -86,6 +86,98 @@ class _FakeProcess:
 
 
 class SequentialCDReaderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_active_reader_rejects_offset_without_disruption(self):
+        first = b"a" * (2 * PCM_BYTES_PER_SECTOR)
+        second = b"b" * (2 * PCM_BYTES_PER_SECTOR)
+        reader = SequentialCDReader("/dev/test", [(1, 2), (2, 2)])
+        process = _FakeProcess(first + second, 777)
+        try:
+            with patch.object(
+                asyncio, "create_subprocess_exec", return_value=process
+            ) as spawn:
+                self.assertEqual(
+                    b"".join([c async for c in reader.stream_track(1)]),
+                    first,
+                )
+                producer = reader._producer
+                with self.assertRaisesRegex(
+                    SequentialReaderError, "Offset requires a new reader"
+                ):
+                    await anext(reader.stream_track(2, offset_sectors=1))
+                self.assertIs(reader._producer, producer)
+                self.assertNotIn(2, reader._requested)
+                self.assertEqual(
+                    b"".join([c async for c in reader.stream_track(2)]),
+                    second,
+                )
+                spawn.assert_called_once()
+        finally:
+            await reader.close()
+
+    async def test_offset_extraction_failures(self):
+        sector = b"a" * PCM_BYTES_PER_SECTOR
+        cases = (
+            ("short", sector, 0, "before the final track boundary"),
+            ("excess", sector * 3, 0, "beyond the final track"),
+            ("exit", sector * 2, 1, "exited with status 1"),
+        )
+        for name, pcm, status, message in cases:
+            with self.subTest(case=name):
+                failures = []
+                reader = SequentialCDReader(
+                    "/dev/test", [(1, 3)],
+                    on_failure=failures.append,
+                )
+                process = _FakeProcess(pcm, 777)
+
+                async def wait():
+                    process.returncode = status
+                    return status
+
+                process.wait = wait
+                try:
+                    with patch.object(
+                        asyncio, "create_subprocess_exec",
+                        return_value=process,
+                    ) as spawn:
+                        try:
+                            async for chunk in reader.stream_track(
+                                1, offset_sectors=1
+                            ):
+                                pass
+                        except SequentialReaderError:
+                            pass
+
+                        await asyncio.wait_for(reader._producer, 2)
+                        self.assertEqual(len(failures), 1)
+                        self.assertIn(message, str(failures[0]))
+                        spawn.assert_called_once()
+                        self.assertIn(
+                            "1[0:00.01]-1", spawn.call_args.args
+                        )
+                        self.assertIsNotNone(process.returncode)
+                finally:
+                    await reader.close()
+
+    async def test_direct_offsets_and_boundaries(self):
+        for offset, span in ((1, "1[0:00.01]-2"), (4576, "1[1:01.01]-2")):
+            with self.subTest(offset=offset):
+                first = b"a" * PCM_BYTES_PER_SECTOR
+                second = b"b" * PCM_BYTES_PER_SECTOR
+                reader = SequentialCDReader("/dev/test", [(1, offset + 1), (2, 1)])
+                try:
+                    with patch.object(asyncio, "create_subprocess_exec", return_value=_FakeProcess(first + second, 777)) as spawn:
+                        for invalid in (-1, offset + 1, 0.5, True):
+                            with self.assertRaises(ValueError):
+                                await anext(reader.stream_track(1, offset_sectors=invalid))
+                        spawn.assert_not_called()
+                        self.assertEqual(b"".join([c async for c in reader.stream_track(1, offset_sectors=offset)]), first)
+                        self.assertEqual(b"".join([c async for c in reader.stream_track(2)]), second)
+                        spawn.assert_called_once()
+                        self.assertIn(span, spawn.call_args.args)
+                finally:
+                    await reader.close()
+
     async def test_reads_tracks_from_one_process_and_routes_exact_pcm(self) -> None:
         track1 = b"1" * PCM_BYTES_PER_SECTOR
         track2 = b"2" * PCM_BYTES_PER_SECTOR

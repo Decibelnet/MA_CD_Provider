@@ -66,6 +66,8 @@ class CDReaderManager:
         except ValueError as err:
             raise SequentialReaderError("Track is not on this disc") from err
 
+        offset_sectors = seek_position * 75
+        track_length = self.track_sectors[index][1]
         reader = None
         stream = None
         first = None
@@ -86,6 +88,10 @@ class CDReaderManager:
                     await self._release()
                 if before_start is not None:
                     await before_start(new_reader)
+                if offset_sectors >= track_length:
+                    if on_prepared is not None:
+                        on_prepared()
+                    return
                 if new_reader:
                     if self._on_failure is None:
                         self._reader = SequentialCDReader(self.device, self.track_sectors)
@@ -103,7 +109,10 @@ class CDReaderManager:
                         self._reader = created_reader
                 reader = self._reader
                 self._last_index = index
-                stream = reader.stream_track(track_number)
+                stream = (
+                    reader.stream_track(track_number, offset_sectors=offset_sectors)
+                    if offset_sectors else reader.stream_track(track_number)
+                )
                 # Schedule registration in request order, without holding the
                 # lock while waiting for audio (which may need another consumer).
                 first = asyncio.create_task(anext(stream))
@@ -119,17 +128,12 @@ class CDReaderManager:
                         raise asyncio.CancelledError
                     on_prepared()
 
-            skip = seek_position * 176400
             async with aclosing(stream):
                 try:
                     chunk = await first
                 except StopAsyncIteration:
                     return
                 while True:
-                    if skip:
-                        count = min(skip, len(chunk))
-                        skip -= count
-                        chunk = chunk[count:]
                     if chunk:
                         yield chunk
                     try:

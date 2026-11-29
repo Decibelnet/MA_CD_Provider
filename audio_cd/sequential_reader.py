@@ -1,7 +1,6 @@
-"""Experimental single-process reader for sequential audio-CD tracks.
+"""Single-process reader for sequential audio-CD tracks.
 
-This module is deliberately not wired into the provider yet. It provides a
-bounded, testable prototype for routing one continuous cdparanoia read into
+Routes one continuous cdparanoia read into
 per-track async streams. Track lengths are expressed in CD sectors (2352 PCM
 bytes per sector), avoiding rounded-duration boundary errors.
 """
@@ -113,10 +112,8 @@ class SequentialCDReader:
     57 seconds of CDDA PCM). The producer naturally pauses when that queue is
     full, so memory use stays bounded.
 
-    This first prototype intentionally supports one stream consumer per track
-    and sequential, unseeked reads only. Seeking/restarts and provider
-    lifecycle integration are follow-up work; the production provider still
-    uses its existing drive path until those cases are tested.
+    Supports one consumer per track and an optional sector offset on the
+    first request. Further seeks require a replacement reader.
     """
 
     def __init__(
@@ -151,12 +148,19 @@ class SequentialCDReader:
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
 
-    async def stream_track(self, track_number: int) -> AsyncGenerator[bytes]:
+    async def stream_track(
+        self, track_number: int, *, offset_sectors: int = 0,
+    ) -> AsyncGenerator[bytes]:
         """Yield one track from the shared sequential read."""
         if self._closed:
             raise SequentialReaderError("Reader is closed")
         if track_number not in self._queues:
             raise SequentialReaderError(f"Track {track_number} is not on this disc")
+        track_length = next(s for n, s in self.track_sectors if n == track_number)
+        if type(offset_sectors) is not int or not 0 <= offset_sectors < track_length:
+            raise ValueError("Offset must be within the track")
+        if offset_sectors and self._producer is not None:
+            raise SequentialReaderError("Offset requires a new reader")
         if track_number in self._requested:
             raise SequentialReaderError(
                 f"Track {track_number} can only be consumed once by this reader"
@@ -165,7 +169,7 @@ class SequentialCDReader:
         if self._producer is None:
             self._start_track = track_number
             self._producer = asyncio.create_task(
-                self._read_sequentially(track_number),
+                self._read_sequentially(track_number, offset_sectors),
                 name=f"cd-sequential-reader-{track_number}",
             )
         elif self._start_track is not None and track_number < self._start_track:
@@ -203,7 +207,7 @@ class SequentialCDReader:
                     with contextlib.suppress(asyncio.QueueEmpty):
                         queue.get_nowait()
 
-    async def _read_sequentially(self, start_track: int) -> None:
+    async def _read_sequentially(self, start_track: int, offset_sectors: int = 0) -> None:
         assert self._process is None
         start_index = next(
             index
@@ -212,12 +216,17 @@ class SequentialCDReader:
         )
         selected_tracks = self.track_sectors[start_index:]
         last_track = selected_tracks[-1][0]
+        start_span = str(start_track)
+        if offset_sectors:
+            seconds, frames = divmod(offset_sectors, 75)
+            minutes, seconds = divmod(seconds, 60)
+            start_span += f"[{minutes}:{seconds:02d}.{frames:02d}]"
         command = (
             "cdparanoia",
             "-d",
             self.device,
             "-r",
-            f"{start_track}-{last_track}",
+            f"{start_span}-{last_track}",
             "-",
         )
         try:
@@ -237,7 +246,7 @@ class SequentialCDReader:
                 raise
             assert self._process.stdout is not None
             track_index = 0
-            remaining = selected_tracks[0][1] * PCM_BYTES_PER_SECTOR
+            remaining = (selected_tracks[0][1] - offset_sectors) * PCM_BYTES_PER_SECTOR
             while chunk := await self._process.stdout.read(self.chunk_size):
                 view = memoryview(chunk)
                 offset = 0
