@@ -1,0 +1,16 @@
+name: Publication safeguard tests
+on:
+  push:
+    branches:
+      - test/publication-tag-safeguards
+permissions:
+  contents: read
+  packages: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -p test_publication_tags.py -v
